@@ -262,30 +262,63 @@ def clocks(data):
 			yield o, int.from_bytes(data[o + 10:o + 14], "big") << 1 | (
 				data[o + 14] >> 7)
 
+def folder_files(folder):
+	"""Returns {path in the disc: file} of an extracted disc image: the
+	folder with the BDMV folder, or the BDMV folder itself"""
+	folder = os.path.abspath(folder)
+	if os.path.basename(folder).lower() == "bdmv":
+		folder = os.path.dirname(folder)
+	result = {}
+	for name in ("STREAM", "CLIPINF"):
+		for root in [r for r in os.listdir(folder) if r.lower() == "bdmv"]:
+			for sub in os.listdir(os.path.join(folder, root)):
+				path = os.path.join(folder, root, sub)
+				if sub.lower() == name.lower() and os.path.isdir(path):
+					for f in os.listdir(path):
+						result["/BDMV/%s/%s" % (name, f)] = os.path.join(
+							path, f)
+	return result
+
 def open_main(path, wanted=None):
 	"""Returns (MainStream, {pid: language})"""
-	name = file_type_info(path).archived_file if is_rar(path) else ""
-	stream = RarStream(path, name) if is_rar(path) else open(path, "rb")
-	head = stream.read(PACKET * 3)
-	if len(head) == PACKET * 3 and head[4::PACKET] == b"GGG":
-		size = stream.seek(0, 2) or stream.tell()
-		return MainStream(stream, [(0, size)], path), {}
-	files = DiscImage(stream).files()
-	streams = {name: extents for name, extents in files.items()
+	def open_file(name):
+		size = os.path.getsize(files[name])
+		return MainStream(open(files[name], "rb"), [(0, size)], name)
+
+	def open_extents(name):
+		return MainStream(stream, files[name], name)
+
+	folder = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+	if os.path.isdir(path):
+		files, open_name = folder_files(path), open_file
+	else:
+		name = file_type_info(path).archived_file if is_rar(path) else ""
+		stream = RarStream(path, name) if is_rar(path) else open(path, "rb")
+		head = stream.read(PACKET * 3)
+		if len(head) == PACKET * 3 and head[4::PACKET] == b"GGG":
+			if os.path.basename(folder).lower() != "bdmv":
+				size = stream.seek(0, 2) or stream.tell()
+				return MainStream(stream, [(0, size)], path), {}
+			# file of an extracted disc image
+			files, open_name = folder_files(folder), open_file
+			wanted = os.path.basename(path)
+		else:
+			files, open_name = DiscImage(stream).files(), open_extents
+
+	streams = [name for name in files
 	           if name.lower().startswith("/bdmv/stream/") and
-	           name.lower().endswith(".m2ts")}
-	if wanted:
-		streams = {n: e for n, e in streams.items() if wanted in n}
+	           name.lower().endswith(".m2ts") and (wanted or "") in name]
 	if not streams:
 		raise RebuildError("No .m2ts file found in the main file")
-	name = max(streams, key=lambda n: sum(s for _, s in streams[n]))
+	main_stream = max((open_name(name) for name in sorted(streams)),
+	                  key=lambda m: m.size)
 	languages = {}
-	info = "/BDMV/CLIPINF/%s.clpi" % name.rsplit("/", 1)[1][:5]
-	for path, extents in files.items():
-		if path.lower() == info.lower():
-			clip = MainStream(stream, extents, path)
+	info = "/BDMV/CLIPINF/%s.clpi" % main_stream.name.rsplit("/", 1)[1][:5]
+	for name in files:
+		if name.lower() == info.lower():
+			clip = open_name(name)
 			languages = clip_languages(clip.read(0, clip.size))
-	return MainStream(stream, streams[name], name), languages
+	return main_stream, languages
 
 def clip_languages(clpi):
 	"""{pid: language} from the ProgramInfo of a .clpi file"""
@@ -727,7 +760,8 @@ def main(argv=None):
 		"Rebuild an .m2ts sample made with tsMuxeR from an existing .srs "
 		"file by trying tsMuxeR versions and settings."))
 	parser.add_argument("srs", help="the .srs file of the sample")
-	parser.add_argument("main", help="disc image, .m2ts file or first RAR")
+	parser.add_argument("main", help="disc image, folder of an extracted "
+		"disc image, .m2ts file or first RAR")
 	parser.add_argument("-t", "--tsmuxer", action="append", required=True,
 		help="tsMuxeR executable or a folder with several versions. "
 		"Can be used more than once: tried in this order.")

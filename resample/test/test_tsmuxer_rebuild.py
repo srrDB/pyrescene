@@ -161,6 +161,35 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertEqual(data[6900:7200], main.read(6900, 300))
 		self.assertEqual(1000 + 40 * 90000, main.clock_at(40 * 192))
 
+	def test_extracted_disc(self):
+		folder = tempfile.mkdtemp()
+		try:
+			small, large = pcr_packet(0) * 3, pcr_packet(90000) * 5
+			clpi = (b"HDMV0200" + struct.pack(">II", 0, 20) + b"\x00" * 8 +
+			        b"\x00\x01" + b"\x00" * 4 + b"\x01\x00\x01\x00" +
+			        b"\x11\x00\x05\x86\x61deu")
+			for name, data in (("STREAM/00001.m2ts", small),
+			                   ("STREAM/00006.m2ts", large),
+			                   ("CLIPINF/00006.clpi", clpi)):
+				path = os.path.join(folder, "BDMV", name)
+				if not os.path.isdir(os.path.dirname(path)):
+					os.makedirs(os.path.dirname(path))
+				with open(path, "wb") as f:
+					f.write(data)
+			for path, wanted in ((folder, None), (folder, "00006"),
+			                     (os.path.join(folder, "BDMV"), None),
+			                     (os.path.join(folder, "BDMV", "STREAM",
+			                                   "00006.m2ts"), None)):
+				main, languages = tr.open_main(path, wanted)
+				self.assertEqual("/BDMV/STREAM/00006.m2ts", main.name)
+				self.assertEqual(large, main.read(0, 5000))
+				self.assertEqual({0x1100: "deu"}, languages)
+			main, languages = tr.open_main(folder, "00001")
+			self.assertEqual((small, {}), (main.read(0, 5000), languages))
+			self.assertRaises(tr.RebuildError, tr.open_main, folder, "9")
+		finally:
+			shutil.rmtree(folder)
+
 	def test_clip_languages(self):
 		streams = (b"\x10\x11\x05\x1b\x61\x30\x00\x00"
 		           b"\x11\x00\x05\x86\x61deu"
