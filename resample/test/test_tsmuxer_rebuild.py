@@ -1,0 +1,176 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+import io
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "..", "..", "scripts")
+
+if sys.version_info[0] >= 3:
+	sys.path.insert(0, SCRIPTS)
+	import tsmuxer_rebuild as tr
+	sys.path.remove(SCRIPTS)
+
+PROBE = """tsMuxeR version 2.6.15
+Track ID:    4113
+Stream type: H.264
+Stream ID:   V_MPEG4/ISO/AVC
+Stream info: Profile: High@4.1  Resolution: 1920:1080p  Frame rate: 23.976
+Stream lang:
+
+Track ID:    4354
+Stream type: AC3
+Stream ID:   A_AC3
+Stream info: Bitrate: 192Kbps Sample Rate: 48KHz Channels: 2
+Stream delay: -7
+
+Track ID:    4608
+Stream type: PGS
+Stream ID:   S_HDMV/PGS
+Stream info: Presentation Graphic Stream #0
+"""
+
+def pat_pmt(entries):
+	pmt = b"\x02\xb0" + struct.pack("B", 13 + sum(map(len, entries)))
+	pmt += b"\x00\x01\xc1\x00\x00\xf0\x01\xf0\x00" + b"".join(entries)
+	pmt = b"\x00\x00\x00\x00\x47\x41\x00\x10\x00" + pmt + b"\x00" * 4
+	return b"\x00" * 192 + pmt + b"\xff" * (192 - len(pmt))
+
+def pcr_packet(ticks):
+	pcr = struct.pack(">I", ticks >> 1) + struct.pack("B", (ticks & 1) << 7)
+	packet = b"\x00" * 4 + b"\x47\x10\x01\x20\xb7\x10" + pcr
+	return packet + b"\x00" * (192 - len(packet))
+
+@unittest.skipIf(sys.version_info[0] < 3, "Python 3 script")
+class TestTsmuxerRebuild(unittest.TestCase):
+	def test_cut_starts(self):
+		# arrival time stamps of real samples, main stream of 2 hours
+		for ats, seconds, offset in ((0x0ecadae0, 900, 378000000),
+		                             (0x28c89fc0, 240, 378000000),
+		                             (0x0713f550, 240, 54000000)):
+			starts = tr.cut_starts(struct.pack(">I", ats), "23.976", 7200,
+			                       offset)
+			self.assertEqual(seconds, starts[0].seconds)
+			self.assertTrue(len(starts) < 10, starts)
+
+	def test_cut_start_behaviour(self):
+		# a cut start at 61 seconds with other versions
+		frame = 90000 * 1001 / 24000.
+		offset = 54000000
+		for behaviour, ticks in (
+				(tr.FRAME_AFTER, 1463 * frame),
+				(tr.FRAME_BEFORE, 1456 * frame),
+				(tr.AUDIO_AFTER, 61 * 90000 + 240)):
+			clock = (offset - tr.VBV + round(ticks)) * 300
+			head = struct.pack(">I", (clock - tr.FIRST_PCR_DISTANCE) %
+			                   tr.ATS_WRAP)
+			starts = tr.cut_starts(head, "23.976", 600, offset, behaviour)
+			self.assertEqual(61, starts[0].seconds, behaviour)
+
+	def test_attempt_order(self):
+		late = (tr.CutStart(7557, 0, 0.), 1, None, tr.FRAME_AFTER)
+		early = (tr.CutStart(240, 0, 0.5), 2, None, tr.FRAME_AFTER)
+		audio = (tr.CutStart(100, 0, 0.), 3, None, tr.AUDIO_AFTER)
+		other = (tr.CutStart(239, 1, 0.5), 2, None, tr.FRAME_AFTER)
+		self.assertEqual([early, late, audio, other], sorted(
+			[audio, other, late, early], key=tr.attempt_order))
+
+	def test_pts_offset(self):
+		for offset in tr.PTS_OFFSETS:
+			for first in (3754, 0, -630):  # -630: audio delay of -7 ms
+				clock = ((offset - tr.VBV + first) * 300 -
+				         tr.FIRST_PCR_DISTANCE)
+				head = struct.pack(">I", clock % tr.ATS_WRAP)
+				self.assertEqual(offset, tr.find_pts_offset(head))
+
+	def test_same_format(self):
+		head = pat_pmt([b"\x1b\xf0\x11\xf0\x00"])
+		other = b"\x01" * 4 + head[4:192] + b"\x02" * 4 + head[196:]
+		self.assertTrue(tr.same_format(head, other[:256]))
+		self.assertFalse(tr.same_format(head, other[:204] + b"\x55"))
+		self.assertFalse(tr.same_format(b"", other[:256]))
+
+	def test_variants(self):
+		tracks = tr.parse_tracks(PROBE)
+		settings = tr.Settings(None, tracks, {}, True, "", True)
+		self.assertEqual([10, 10], [len(g) for g in tr.variants(settings)])
+		# SEI options are for H.264 only
+		tracks[0] = tracks[0]._replace(codec="V_MPEGH/ISO/HEVC")
+		self.assertEqual([2, 2], [len(g) for g in tr.variants(settings)])
+		settings = settings._replace(tracks=tracks[:1])
+		self.assertEqual([1, 1], [len(g) for g in tr.variants(settings)])
+
+	def test_find_muxers(self):
+		folder = tempfile.mkdtemp()
+		try:
+			build = os.path.join(folder, "build-2.7.0", "tsMuxer")
+			os.makedirs(build)
+			names = ("tsmuxer-2.7.0", "tsmuxer-2.6.15", "tsMuxeRGUI",
+			         "tsmuxer.log", os.path.join(build, "tsmuxer"))
+			for name in names:
+				path = os.path.join(folder, name)
+				with open(path, "w") as f:
+					f.write("#!/bin/sh\n")
+				os.chmod(path, 0o755)
+			found = [os.path.basename(m.path)
+			         for m in tr.find_muxers([folder])]
+			self.assertEqual(["tsmuxer-2.6.15", "tsmuxer-2.7.0"], found)
+			found = tr.find_muxers([os.path.join(folder, "build-2.7.0")])
+			self.assertEqual(1, len(found))
+		finally:
+			shutil.rmtree(folder)
+
+	def test_meta(self):
+		tracks = tr.parse_tracks(PROBE)
+		self.assertEqual([4113, 4354, 4608], [t.pid for t in tracks])
+		self.assertEqual([0, -7, 0], [t.delay for t in tracks])
+		settings = tr.Settings(tr.Muxer("", ""), tracks, {4354: "eng"}, True,
+		                       "insertSEI, contSPS", True)
+		lines = tr.make_meta(settings, "in.m2ts", 900, 970).splitlines()
+		self.assertTrue(lines[0].endswith(
+			"--cut-start=900000ms --cut-end=970000ms"))
+		self.assertEqual('V_MPEG4/ISO/AVC, "in.m2ts", fps=23.976, '
+		                 'insertSEI, contSPS, track=4113', lines[1])
+		self.assertEqual('A_AC3, "in.m2ts", timeshift=-7ms, track=4354, '
+		                 'lang=eng', lines[2])
+		self.assertTrue("fps=23.976, track=4608" in lines[3])
+
+	def test_track_subsets(self):
+		tracks = tr.parse_tracks(PROBE)
+		entries = [b"\x1b\xf0\x11\xf0\x02\x05\x00", b"\x81\xf1\x00\xf0\x00",
+		           b"\x90\xf2\x00\xf0\x03\x0a\x01\x00"]
+		full = pat_pmt(entries)
+		self.assertEqual(entries, tr.parse_pmt(full)[1])
+		self.assertEqual([], list(tr.track_subsets(full, full, tracks)))
+		found = list(tr.track_subsets(full, pat_pmt(entries[:2]), tracks))
+		self.assertEqual([tracks[:2]], found)
+
+	def test_main_stream(self):
+		# a stream in two parts of a disc image, one second per packet
+		data = b"".join(pcr_packet(1000 + i * 90000) for i in range(100))
+		image = b"x" * 50 + data[:7000] + b"y" * 30 + data[7000:]
+		main = tr.MainStream(io.BytesIO(image), [
+			(50, 7000), (7080, len(data) - 7000)], "")
+		self.assertEqual(data, main.read(0, len(data) + 10))
+		self.assertEqual(data[6900:7200], main.read(6900, 300))
+		self.assertEqual(1000 + 40 * 90000, main.clock_at(40 * 192))
+
+	def test_clip_languages(self):
+		streams = (b"\x10\x11\x05\x1b\x61\x30\x00\x00"
+		           b"\x11\x00\x05\x86\x61deu"
+		           b"\x12\x00\x05\x90tur\x00")
+		clpi = b"HDMV0200" + struct.pack(">II", 0, 20) + b"\x00" * 4
+		clpi += (b"\x00\x00\x00\x00\x00\x01" + b"\x00" * 4 + b"\x01\x00" +
+		         b"\x03\x00" + streams)
+		self.assertEqual({0x1100: "deu", 0x1200: "tur"},
+		                 tr.clip_languages(clpi))
+		self.assertEqual({}, tr.clip_languages(b"HDMV"))
+
+if __name__ == "__main__":
+	unittest.main()
