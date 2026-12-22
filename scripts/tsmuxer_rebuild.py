@@ -46,6 +46,11 @@ Samples can also be one of the files that tsMuxeR makes with its split option.
 The step between the first two time stamps shows this. The main file is then
 split like that from its start, until the part that is the sample.
 
+The clock of the sample can also have a custom start time. The GUI sets it to
+the start time of a playlist when that is opened, and it can be entered. When
+nothing else is found, the start times of the playlists on the disc and all
+whole seconds are tried.
+
 tsMuxeR itself is not included, see build_tsmuxer.sh. Example:
   tsmuxer_rebuild.py sample.srs disc.iso -t ~/tsmuxer -o output/
 """
@@ -88,13 +93,20 @@ AUDIO_AFTER = "first audio frame after the cut start"  # e.g. 2.20.0
 SPLIT_PART = "part of a split main file"
 MAX_AUDIO_FRAME = 0.035
 MAX_SPLIT_OPTIONS = 12
+START_TIME_CLOCK = 45000
+MAX_START_TIME = 2 ** 31 - 1  # limit of the GUI
+# the first frame of a cut can be some frames after the cut start
+MAX_FIRST_FRAME = 0.5
 CALIBRATION_STARTS = (7, 11, 16)
 TEST_SECONDS = 3
 MARGIN_SECONDS = 20  # main file data copied after the cut end
 
 Track = namedtuple("Track", "pid codec delay fps")
 Muxer = namedtuple("Muxer", "path hdmv_option")
-Settings = namedtuple("Settings", "muxer tracks languages fps sei timeshift")
+Settings = namedtuple("Settings", "muxer tracks languages fps sei timeshift "
+                      "start_time")
+Settings.__new__.__defaults__ = (0,)  # 45 kHz, 0: default of the version
+Format = namedtuple("Format", "settings pts_offset step whole_ticks")
 CutStart = namedtuple("CutStart", "seconds option fraction")
 
 class RebuildError(Exception):
@@ -250,6 +262,33 @@ class MainStream(object):
 				low = middle
 		return min(self.size, high + (1 << 22)) // PACKET * PACKET
 
+	def frame_times(self, pid, position):
+		"""Yields the PTS of the video frames from that position on."""
+		position -= position % PACKET
+		while position < self.size:
+			data = self.read(position, PACKET * 32768)
+			for o in range(0, len(data) - PACKET + 1, PACKET):
+				if (data[o + 6] != pid & 0xFF or
+				    data[o + 5] & 0x5F != 0x40 | pid >> 8):
+					continue  # other PID or no start of a frame
+				start = o + 8
+				if data[o + 7] & 0x20:
+					start += 1 + data[o + 8]
+				if data[start + 7:start + 8] >= b"\x80":
+					yield read_pts(data, start + 9)
+			position += PACKET * 32768
+
+	def first_frame(self, pid, seconds):
+		"""Time in 90 kHz ticks of the first frame in a cut that starts
+		then: the first one in the stream that isn't shown earlier"""
+		zero = next(self.frame_times(pid, 0))
+		position = max(0, self.position_of(max(0, seconds - 3)) - (1 << 24))
+		for pts in self.frame_times(pid, position):
+			ticks = (pts - zero) % 2 ** 33
+			if seconds * CLOCK - 1 <= ticks < 2 ** 32:
+				return ticks
+		return None
+
 	def copy(self, path, end):
 		"""Adds data to the file until it has the stream up to end."""
 		with open(path, "ab") as out:
@@ -260,6 +299,10 @@ class MainStream(object):
 					raise RebuildError("Main file is incomplete")
 				out.write(data)
 				position += len(data)
+
+def read_pts(data, pos):
+	return ((data[pos] >> 1 & 7) << 30 | data[pos + 1] << 22 |
+	        data[pos + 2] >> 1 << 15 | data[pos + 3] << 7 | data[pos + 4] >> 1)
 
 def clocks(data):
 	"""Yields (offset, PCR in 90 kHz) of the M2TS packets in the data"""
@@ -275,7 +318,7 @@ def folder_files(folder):
 	if os.path.basename(folder).lower() == "bdmv":
 		folder = os.path.dirname(folder)
 	result = {}
-	for name in ("STREAM", "CLIPINF"):
+	for name in ("STREAM", "CLIPINF", "PLAYLIST"):
 		for root in [r for r in os.listdir(folder) if r.lower() == "bdmv"]:
 			for sub in os.listdir(os.path.join(folder, root)):
 				path = os.path.join(folder, root, sub)
@@ -286,7 +329,7 @@ def folder_files(folder):
 	return result
 
 def open_main(path, wanted=None):
-	"""Returns (MainStream, {pid: language})"""
+	"""Returns (MainStream, {pid: language}, [playlist start times])"""
 	def open_file(name):
 		size = os.path.getsize(files[name])
 		return MainStream(open(files[name], "rb"), [(0, size)], name)
@@ -304,7 +347,7 @@ def open_main(path, wanted=None):
 		if len(head) == PACKET * 3 and head[4::PACKET] == b"GGG":
 			if os.path.basename(folder).lower() != "bdmv":
 				size = stream.seek(0, 2) or stream.tell()
-				return MainStream(stream, [(0, size)], path), {}
+				return MainStream(stream, [(0, size)], path), {}, []
 			# file of an extracted disc image
 			files, open_name = folder_files(folder), open_file
 			wanted = os.path.basename(path)
@@ -324,7 +367,23 @@ def open_main(path, wanted=None):
 		if name.lower() == info.lower():
 			clip = open_name(name)
 			languages = clip_languages(clip.read(0, clip.size))
-	return main_stream, languages
+	start_times = set()
+	for name in files:
+		if re.match(r"(?i)/bdmv/playlist/[^/]*\.mpls$", name):
+			playlist = open_name(name)
+			start_times.add(playlist_start_time(
+				playlist.read(0, playlist.size)))
+	return main_stream, languages, sorted(start_times - {0})
+
+def playlist_start_time(mpls):
+	"""IN_time of the first play item (45 kHz), 0 when there is none"""
+	try:
+		(pos,) = struct.unpack_from(">I", mpls, 8)
+		if not struct.unpack_from(">H", mpls, pos + 6)[0]:
+			return 0
+		return struct.unpack_from(">I", mpls, pos + 10 + 14)[0]
+	except struct.error:
+		return 0
 
 def clip_languages(clpi):
 	"""{pid: language} from the ProgramInfo of a .clpi file"""
@@ -414,6 +473,8 @@ def make_meta(settings, source, start, end, split=""):
 	"""The settings file like tsMuxerGUI makes it. start, end: seconds
 	split: option to split the output"""
 	options = split or "--cut-start=%dms" % (start * 1000)
+	if settings.start_time:
+		options += " --start-time=%d" % settings.start_time
 	lines = ["MUXOPT --no-pcr-on-video-pid --new-audio-pes%s --vbr "
 	         "--vbv-len=500 %s --cut-end=%dms" % (
 	         settings.muxer.hdmv_option, options, end * 1000)]
@@ -541,12 +602,14 @@ def start_behaviour(workspace, settings, pts_offset):
 			behaviour = FRAME_BEFORE
 	return behaviour
 
-def cut_starts(signature, fps, duration, pts_offset, behaviour=FRAME_AFTER):
+def cut_starts(signature, fps, duration, pts_offset, behaviour=FRAME_AFTER,
+               whole_ticks=False):
 	"""Possible cut starts, most likely first.
 
 	The 30 bit arrival time stamp only has the time of the first PCR modulo
 	39.8 seconds. Few of these times are also the time of a frame, or just
-	after a whole second for audio frames."""
+	after a whole second for audio frames.
+	whole_ticks: the time must be a whole number of 90 kHz ticks"""
 	result = {}
 	distance = FIRST_PCR_DISTANCE
 	if behaviour == SPLIT_PART:
@@ -554,7 +617,10 @@ def cut_starts(signature, fps, duration, pts_offset, behaviour=FRAME_AFTER):
 	base = first_clock(signature, pts_offset, distance)
 	while base < duration * CLOCK * 300:
 		ticks = base / 300.
+		whole = base % 300 == 0
 		base += ATS_WRAP
+		if whole_ticks and not whole:
+			continue
 		seconds = ticks / CLOCK
 		whole = int(floor(seconds + 0.0001))
 		fraction = max(0., seconds - whole)
@@ -656,7 +722,7 @@ def test_cut(workspace, settings, start):
 def matching_formats(signature, workspace, muxer, tracks, languages):
 	"""Settings of a version that give the first 256 bytes of the sample,
 	except for the time stamps.
-	Returns [(settings, time stamp offset, time step)]"""
+	Returns a list of Formats."""
 	result = []
 	for langs in ([languages, {}] if languages else [{}]):
 		selections = [tracks]
@@ -671,7 +737,9 @@ def matching_formats(signature, workspace, muxer, tracks, languages):
 			if same_format(head, signature):
 				offset = find_pts_offset(head)
 				if offset is not None:
-					result.append((settings, offset, time_step(head)))
+					result.append(Format(
+						settings, offset, time_step(head),
+						first_clock(head, offset) % 300 == 0))
 			elif selection is tracks:
 				selections.extend(itertools.islice(
 					track_subsets(head, signature, tracks), 32))
@@ -683,7 +751,8 @@ def attempt_order(attempt):
 	start, number, _, behaviour = attempt
 	return (start.option, behaviour == AUDIO_AFTER, start.seconds, number)
 
-def search(srs_data, signature, workspace, muxers, languages, log):
+def search(srs_data, signature, workspace, muxers, languages, start_times,
+           log):
 	workspace.need(MARGIN_SECONDS)
 	first = workspace.main.clock_at(0)
 	last = workspace.main.clock_at(
@@ -694,6 +763,7 @@ def search(srs_data, signature, workspace, muxers, languages, log):
 
 	# 1) versions, tracks and languages: only needs the start of the main file
 	attempts = []
+	normal = []  # formats that can have a custom start time
 	for number, muxer in enumerate(muxers):
 		name = os.path.basename(muxer.path)
 		tracks = parse_tracks(run([muxer.path, workspace.source]))
@@ -708,15 +778,19 @@ def search(srs_data, signature, workspace, muxers, languages, log):
 			continue
 		# 2) cut starts
 		starts = []
-		for settings, offset, step in formats:
-			if step != time_step(signature):
-				behaviour = SPLIT_PART
+		for found in formats:
+			whole_ticks = found.whole_ticks
+			if found.step != time_step(signature):
+				behaviour, whole_ticks = SPLIT_PART, False
 			else:
-				behaviour = start_behaviour(workspace, settings, offset)
-			starts = cut_starts(signature, video[0].fps, duration, offset,
-			                    behaviour)
+				behaviour = start_behaviour(workspace, found.settings,
+				                            found.pts_offset)
+			starts = cut_starts(signature, video[0].fps, duration,
+			                    found.pts_offset, behaviour, whole_ticks)
 			for start in starts:
-				attempts.append((start, number, settings, behaviour))
+				attempts.append((start, number, found.settings, behaviour))
+			if behaviour == FRAME_AFTER and whole_ticks:
+				normal.append(found)
 		log("%s: possible, %s: %s" % (
 			name, "split part starts" if behaviour == SPLIT_PART
 			else "cut starts", ", ".join(clock_text(s.seconds) for s in starts) or "none"))
@@ -733,7 +807,63 @@ def search(srs_data, signature, workspace, muxers, languages, log):
 			                start.seconds, int(ceil(duration)), ends, log)
 		if found:
 			return found
+
+	if normal:
+		log("trying custom start times")
+	video = [t for f in normal for t in f.settings.tracks if t.codec[0] == "V"]
+	for start, start_time in custom_starts(
+			signature, workspace.main, video, duration, start_times):
+		log("possible: cut start %s with start time %d (%s)" % (
+			clock_text(start), start_time,
+			clock_text(start_time / START_TIME_CLOCK)))
+		for found in normal:
+			result = try_cut(
+				srs_data, signature, workspace,
+				found.settings._replace(start_time=start_time), start,
+				int(ceil(duration)), ends, log)
+			if result:
+				return result
 	return None
+
+def shifted_starts(signature, fps, duration, start_times):
+	"""Returns [(..., cut start, start time, ticks)], most likely first, with
+	ticks a time of a frame just after the cut start.
+	start_times: the ones that are tried in addition to whole seconds"""
+	# the arrival time stamp in whole ticks, modulo 2 ** 28
+	base = first_clock(signature, 0)
+	wrap = ATS_WRAP // 4
+	clock = next((c // 300 % wrap for c in
+	              range(base, base + 75 * ATS_WRAP, ATS_WRAP)
+	              if c % 300 == 0), None)
+	if clock is None:
+		return []
+	result = []
+	seconds = range(START_TIME_CLOCK, MAX_START_TIME, START_TIME_CLOCK)
+	for value in itertools.chain(start_times, seconds):
+		if value * 2 in PTS_OFFSETS:
+			continue
+		for ticks in range((clock - value * 2) % wrap, int(duration * CLOCK),
+		                   wrap):
+			start = (ticks + 1) // CLOCK
+			if (ticks - start * CLOCK < MAX_FIRST_FRAME * CLOCK and
+			    frame_error(ticks, fps) <= 2 + start * 0.0015):
+				result.append((value not in start_times, start % 60 != 0,
+				               start % 10 != 0, start, value, ticks))
+	return sorted(set(result))
+
+def custom_starts(signature, main_stream, video, duration, start_times):
+	"""Yields the shifted starts where the main file has a first frame."""
+	if not video:
+		return
+	first_frames = {}
+	for option in shifted_starts(signature, video[0].fps, duration,
+	                             start_times):
+		start, start_time, ticks = option[3:]
+		if start not in first_frames:
+			first_frames[start] = main_stream.first_frame(video[0].pid, start)
+		frame = first_frames[start]
+		if frame is not None and abs(frame - ticks) <= 3 + start * 0.0015:
+			yield start, start_time
 
 def variants(settings):
 	"""Setting combinations that can't be seen in the first 256 bytes,
@@ -863,6 +993,8 @@ def describe_options(settings):
 		parts.append(settings.sei)
 	if any(t.delay for t in settings.tracks if t.codec[0] != "V"):
 		parts.append("timeshift" if settings.timeshift else "no timeshift")
+	if settings.start_time:
+		parts.append("start time %d" % settings.start_time)
 	return ", ".join(parts)
 
 def clock_text(seconds):
@@ -907,13 +1039,14 @@ def main(argv=None):
 		muxers = find_muxers(args.tsmuxer)
 		if not muxers:
 			raise RebuildError("No tsMuxeR executable found")
-		main_stream, languages = open_main(args.main, args.stream)
+		main_stream, languages, start_times = open_main(
+			args.main, args.stream)
 		log("Main stream: %s" % main_stream.name)
 		with tempfile.TemporaryDirectory(prefix="tsmuxer_rebuild_",
 		                                 dir=args.temp) as folder:
 			workspace = Workspace(main_stream, folder)
 			found = search(srs_data, signature, workspace, muxers, languages,
-			               log)
+			               start_times, log)
 			if not found:
 				raise RebuildError("No settings found that give this sample "
 				                   "(%d tsMuxeR runs)" % workspace.runs)

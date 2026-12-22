@@ -87,6 +87,44 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertTrue("--split-size=200MB" in options, options)
 		self.assertTrue(len(options) <= tr.MAX_SPLIT_OPTIONS)
 
+	def test_whole_ticks(self):
+		ats = struct.pack(">I", 0x0ecadae0)
+		starts = tr.cut_starts(ats, "23.976", 6900, 378000000,
+		                       tr.FRAME_AFTER, True)
+		self.assertEqual([900, 899], [s.seconds for s in starts])
+
+	def test_custom_start_time(self):
+		# real sample: cut at 10:00 with a start time of 10:09:20
+		ats = struct.pack(">I", 0x19c08770)
+		self.assertEqual([], tr.cut_starts(ats, "23.976", 5257, 378000000,
+		                                   tr.FRAME_AFTER, True))
+		found = tr.shifted_starts(ats, "23.976", 5257, [])
+		self.assertTrue((600, 1645200000) in [o[3:5] for o in found])
+		# start time of a playlist first
+		ticks = round(1463 * 90000 * 1001 / 24000.)
+		clock = (46493 * 2 - tr.VBV + ticks) * 300 - tr.FIRST_PCR_DISTANCE
+		found = tr.shifted_starts(struct.pack(">I", clock), "23.976", 5257,
+		                          [46493])
+		self.assertEqual((61, 46493, ticks), found[0][3:])
+		self.assertEqual([], tr.shifted_starts(
+			struct.pack(">I", clock + 1), "23.976", 5257, [46493]))
+
+	def test_first_frame(self):
+		def frame(ticks):
+			pts = [0x21 | ticks >> 30 << 1, ticks >> 22 & 0xFF,
+			       (ticks >> 15 & 0x7F) << 1 | 1, ticks >> 7 & 0xFF,
+			       (ticks & 0x7F) << 1 | 1]
+			data = (b"\x00\x00\x00\x00\x47\x50\x11\x10\x00\x00\x01\xe0\x00"
+			        b"\x00\x80\x80\x05" + bytes(bytearray(pts)))
+			return data + b"\xff" * (192 - len(data))
+		# 25 fps with frames that are shown before the previous one
+		order = [n + d for n in range(0, 300, 3) for d in (2, 0, 1)]
+		data = b"".join(pcr_packet(n * 3600) + frame(90000 + n * 3600)
+		                for n in [0] + order)
+		main = tr.MainStream(io.BytesIO(data), [(0, len(data))], "")
+		self.assertEqual(90000 * 4 + 3600, main.first_frame(0x1011, 4))
+		self.assertEqual(None, main.first_frame(0x1011, 100))
+
 	def test_attempt_order(self):
 		late = (tr.CutStart(7557, 0, 0.), 1, None, tr.FRAME_AFTER)
 		early = (tr.CutStart(240, 0, 0.5), 2, None, tr.FRAME_AFTER)
@@ -186,9 +224,12 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			clpi = (b"HDMV0200" + struct.pack(">II", 0, 20) + b"\x00" * 8 +
 			        b"\x00\x01" + b"\x00" * 4 + b"\x01\x00\x01\x00" +
 			        b"\x11\x00\x05\x86\x61deu")
+			mpls = (b"MPLS0200" + struct.pack(">I", 12) + b"\x00" * 6 +
+			        b"\x00\x01" + b"\x00" * 16 + struct.pack(">I", 46493))
 			for name, data in (("STREAM/00001.m2ts", small),
 			                   ("STREAM/00006.m2ts", large),
-			                   ("CLIPINF/00006.clpi", clpi)):
+			                   ("CLIPINF/00006.clpi", clpi),
+			                   ("PLAYLIST/00000.mpls", mpls)):
 				path = os.path.join(folder, "BDMV", name)
 				if not os.path.isdir(os.path.dirname(path)):
 					os.makedirs(os.path.dirname(path))
@@ -198,11 +239,12 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			                     (os.path.join(folder, "BDMV"), None),
 			                     (os.path.join(folder, "BDMV", "STREAM",
 			                                   "00006.m2ts"), None)):
-				main, languages = tr.open_main(path, wanted)
+				main, languages, times = tr.open_main(path, wanted)
+				self.assertEqual([46493], times)
 				self.assertEqual("/BDMV/STREAM/00006.m2ts", main.name)
 				self.assertEqual(large, main.read(0, 5000))
 				self.assertEqual({0x1100: "deu"}, languages)
-			main, languages = tr.open_main(folder, "00001")
+			main, languages, _ = tr.open_main(folder, "00001")
 			self.assertEqual((small, {}), (main.read(0, 5000), languages))
 			self.assertRaises(tr.RebuildError, tr.open_main, folder, "9")
 		finally:
