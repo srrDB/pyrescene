@@ -62,7 +62,9 @@ extracted disc or an `.m2ts` file.
   that when it is one part of a split film. The system's temporary folder is
   used by default. On Linux this can be in memory, so use this option there.
   For FFmpeg samples only the part with the sample is copied.
-- `--stream 00001.m2ts`: use this file of the disc, not the largest one.
+- `--stream 00001.m2ts`: only use this file of the disc. By default these are the
+  largest one and all others that are at least half its size: every episode of a
+  TV disc is tried.
 - `-y`: overwrite an existing sample.
 
 The sample is only written when its size and CRC32 match the SRS file.

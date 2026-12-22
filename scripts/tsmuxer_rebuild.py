@@ -120,6 +120,8 @@ LEAD_SECONDS = 10  # main file data copied before the cut start
 MAX_ESTIMATE_ERROR = 0.03
 MAX_LENGTH_ERROR = 0.2
 MAX_SIZE_DIFFERENCE = 0.002  # between similar versions
+# part of the largest stream: smaller ones are extras and not an episode
+MIN_MAIN_SIZE = 0.5
 MARGIN_SECONDS = 20  # main file data copied after the cut end
 
 Track = namedtuple("Track", "pid codec delay fps")
@@ -350,7 +352,8 @@ def folder_files(folder):
 	return result
 
 def open_main(path, wanted=None):
-	"""Returns (MainStream, {pid: language}, [playlist start times])"""
+	"""Returns ([(MainStream, {pid: language})], [playlist start times]).
+	A disc with episodes has more than one main stream."""
 	def open_file(name):
 		size = os.path.getsize(files[name])
 		return MainStream(open(files[name], "rb"), [(0, size)], name)
@@ -381,7 +384,7 @@ def open_main(path, wanted=None):
 		if len(head) == PACKET * 3 and head[4::PACKET] == b"GGG":
 			if os.path.basename(folder).lower() != "bdmv":
 				size = stream.seek(0, 2) or stream.tell()
-				return MainStream(stream, [(0, size)], path), {}, []
+				return [(MainStream(stream, [(0, size)], path), {})], []
 			# file of an extracted disc image
 			stream.close()
 			files, open_name = folder_files(folder), open_file
@@ -394,17 +397,22 @@ def open_main(path, wanted=None):
 	           name.lower().endswith(".m2ts") and (wanted or "") in name]
 	if not streams:
 		raise RebuildError("No .m2ts file found in the main file")
-	main_stream = open_name(max(sorted(streams), key=file_size))
-	languages = {}
-	info = "/BDMV/CLIPINF/%s.clpi" % main_stream.name.rsplit("/", 1)[1][:5]
-	for name in files:
-		if name.lower() == info.lower():
-			languages = clip_languages(read_file(name))
+	largest = max(file_size(name) for name in streams)
+	main_streams = []
+	for stream_name in sorted(streams):
+		if file_size(stream_name) < largest * MIN_MAIN_SIZE:
+			continue
+		languages = {}
+		info = "/BDMV/CLIPINF/%s.clpi" % stream_name.rsplit("/", 1)[1][:5]
+		for name in files:
+			if name.lower() == info.lower():
+				languages = clip_languages(read_file(name))
+		main_streams.append((open_name(stream_name), languages))
 	start_times = set()
 	for name in files:
 		if re.match(r"(?i)/bdmv/playlist/[^/]*\.mpls$", name):
 			start_times.add(playlist_start_time(read_file(name)))
-	return main_stream, languages, sorted(start_times - {0})
+	return main_streams, sorted(start_times - {0})
 
 def playlist_start_time(mpls):
 	"""IN_time of the first play item (45 kHz), 0 when there is none"""
@@ -569,6 +577,11 @@ class Workspace(object):
 		self.folder = folder
 		self.source = os.path.join(folder, "main.m2ts")
 		self.runs = 0
+
+	def clear(self):
+		"""Makes room for the next main stream."""
+		if os.path.exists(self.source):
+			os.unlink(self.source)
 
 	def need(self, seconds):
 		end = self.main.position_of(seconds)
@@ -867,8 +880,53 @@ def attempt_order(attempt):
 	start, number, _, behaviour = attempt
 	return (start.option, behaviour == AUDIO_AFTER, start.seconds, number)
 
-def search(srs_data, signature, workspace, muxers, languages, start_times,
-           log):
+class StreamSearch(object):
+	"""What is possible for one main stream"""
+	def __init__(self, workspace, languages, log):
+		self.workspace = workspace
+		self.languages = languages
+		self.log = log
+		self.duration = 0
+		self.attempts = []
+		self.normal = []  # formats that can have a custom start time
+		self.ends = {}  # cut start -> cut ends, best guess first
+
+def search(srs_data, signature, searches, muxers, start_times, log):
+	"""searches: a StreamSearch for each main stream"""
+	for current in searches:
+		find_attempts(signature, current, muxers)
+		if len(searches) > 1:
+			current.workspace.clear()
+
+	def first_attempts(current):
+		return [a for a in current.attempts
+		        if a[:2] == current.attempts[0][:2]]
+
+	def other_attempts(current):
+		return [a for a in current.attempts
+		        if a[:2] != current.attempts[0][:2]]
+
+	# 3) and 4) the most likely version and cut start for all main streams
+	# first: another version often gives the same wrong size
+	for choose in (first_attempts, other_attempts):
+		for current in searches:
+			found = try_attempts(srs_data, signature, current, choose(current))
+			if found:
+				return found
+			if len(searches) > 1:
+				current.workspace.clear()
+
+	for current in searches:
+		found = try_custom_starts(srs_data, signature, current, start_times)
+		if found:
+			return found
+		if len(searches) > 1:
+			current.workspace.clear()
+	return None
+
+def find_attempts(signature, current, muxers):
+	workspace, log = current.workspace, current.log
+	attempts, normal = current.attempts, current.normal
 	workspace.need(MARGIN_SECONDS)
 	first = workspace.main.clock_at(0)
 	last = workspace.main.clock_at(
@@ -876,10 +934,9 @@ def search(srs_data, signature, workspace, muxers, languages, start_times,
 	if first is None or last is None:
 		raise RebuildError("No clock found in the main stream")
 	duration = ((last - first) % 2 ** 33) / float(CLOCK) + 1
+	current.duration = duration
 
 	# 1) versions, tracks and languages: only needs the start of the main file
-	attempts = []
-	normal = []  # formats that can have a custom start time
 	for number, muxer in enumerate(muxers):
 		name = muxer.name
 		tracks = parse_tracks(run(
@@ -890,7 +947,7 @@ def search(srs_data, signature, workspace, muxers, languages, start_times,
 			log("%s: main stream not supported" % name)
 			continue
 		formats = matching_formats(signature, workspace, muxer, tracks,
-		                           languages)
+		                           current.languages)
 		if not formats:
 			log("%s: other output format" % name)
 			continue
@@ -913,32 +970,38 @@ def search(srs_data, signature, workspace, muxers, languages, start_times,
 			name, "split part starts" if behaviour == SPLIT_PART
 			else "cut starts", ", ".join(clock_text(s.seconds) for s in starts) or "none"))
 
-	# 3) and 4) all versions with the most likely cut start first
 	attempts.sort(key=attempt_order)
-	ends = {}  # cut start -> cut ends, best guess first
+
+def try_attempts(srs_data, signature, current, attempts):
 	for start, _, settings, behaviour in attempts:
 		if behaviour == SPLIT_PART:
-			found = try_split(srs_data, signature, workspace, settings,
-			                  start.seconds, log)
+			found = try_split(srs_data, signature, current.workspace, settings,
+			                  start.seconds, current.log)
 		else:
-			found = try_cut(srs_data, signature, workspace, settings,
-			                start.seconds, int(ceil(duration)), ends, log)
+			found = try_cut(srs_data, signature, current.workspace, settings,
+			                start.seconds, int(ceil(current.duration)),
+			                current.ends, current.log)
 		if found:
 			return found
+	return None
 
-	if normal:
+def try_custom_starts(srs_data, signature, current, start_times):
+	log = current.log
+	if current.normal:
 		log("trying custom start times")
-	video = [t for f in normal for t in f.settings.tracks if t.codec[0] == "V"]
+	video = [t for f in current.normal for t in f.settings.tracks
+	         if t.codec[0] == "V"]
 	for start, start_time in custom_starts(
-			signature, workspace.main, video, duration, start_times):
+			signature, current.workspace.main, video, current.duration,
+			start_times):
 		log("possible: cut start %s with start time %d (%s)" % (
 			clock_text(start), start_time,
 			clock_text(start_time / START_TIME_CLOCK)))
-		for found in normal:
+		for found in current.normal:
 			result = try_cut(
-				srs_data, signature, workspace,
+				srs_data, signature, current.workspace,
 				found.settings._replace(start_time=start_time), start,
-				int(ceil(duration)), ends, log)
+				int(ceil(current.duration)), current.ends, log)
 			if result:
 				return result
 	return None
@@ -1268,13 +1331,13 @@ class FFmpegWorkspace(object):
 	the cut. The times count from the start of the used tracks, so FFmpeg needs
 	the start too. It must not correct the jump in time after it."""
 	def __init__(self, workspace, timeline):
+		self.workspace = workspace
 		self.main = workspace.main
 		self.folder = workspace.folder
 		self.head = os.path.getsize(workspace.source)
 		self.source = workspace.source
 		self.timeline = timeline
 		self.part = None
-		self.runs = 0
 
 	def need(self, start, end):
 		begin = int(self.timeline.position(max(0, start - LEAD_SECONDS)))
@@ -1302,7 +1365,7 @@ class FFmpegWorkspace(object):
 	def cut(self, ffmpeg, tracks, seek_first, start, length):
 		"""Returns the path of the sample or None."""
 		self.need(start, start + length)
-		self.runs += 1
+		self.workspace.runs += 1
 		out = os.path.join(self.folder, "sample.m2ts")
 		if os.path.exists(out):
 			os.unlink(out)
@@ -1372,16 +1435,40 @@ def ffmpeg_command(ffmpeg, tracks, seek_first, start, length):
 		ffmpeg.name, ("-ss %s -i INPUT" if seek_first else "-i INPUT -ss %s") %
 		clock_text(start), length, "".join(t + " " for t in tracks))
 
-def search_ffmpeg(srs_data, signature, workspace, ffmpegs, log):
-	workspace.need(MARGIN_SECONDS)
-	timeline = Timeline(workspace.main)
-	runner = FFmpegWorkspace(workspace, timeline)
-	try:
-		return find_ffmpeg_cut(srs_data, signature, runner, ffmpegs, log)
-	finally:
-		workspace.runs = runner.runs
+def search_ffmpeg(srs_data, signature, searches, ffmpegs, log):
+	"""searches: a StreamSearch for each main stream"""
+	cuts = []
+	for index, current in enumerate(searches):
+		current.workspace.need(MARGIN_SECONDS)
+		runner = FFmpegWorkspace(current.workspace,
+		                         Timeline(current.workspace.main))
+		cuts.extend((cost, number, index, runner, cut)
+		            for cost, number, cut in find_ffmpeg_cuts(
+		            	srs_data, signature, runner, ffmpegs, current.log))
+	if cuts:
+		log("%d cuts to try" % len(cuts))
+	cuts.sort(key=lambda c: c[:3])
 
-def find_ffmpeg_cut(srs_data, signature, runner, ffmpegs, log):
+	# 3) the exact length must be a whole number of seconds
+	for count, (_, _, index, runner, cut) in enumerate(cuts, 1):
+		start, estimate, tracks, group = cut
+		if count % 50 == 0:
+			log("%d cuts tried" % count)
+		# with the option before the input there is more audio at the start
+		for seek_first in ((False, True) if start else (False,)):
+			length = whole_length(runner, group[0], tracks, seek_first,
+			                      start, estimate, srs_data.size)
+			if length is None:
+				continue
+			found = try_ffmpeg_cut(srs_data, runner, group, (
+				tracks, seek_first, start, length), searches[index].log)
+			if found:
+				return found
+	return None
+
+def find_ffmpeg_cuts(srs_data, signature, runner, ffmpegs, log):
+	"""Returns [(cost, track option number, (cut start, estimated length,
+	track options, versions))]"""
 	# 1) versions
 	possible = []
 	for ffmpeg in ffmpegs:
@@ -1396,35 +1483,18 @@ def find_ffmpeg_cut(srs_data, signature, runner, ffmpegs, log):
 		if same:
 			possible.append(ffmpeg)
 	if not possible:
-		return None
+		return []
 
 	# 2) cuts that can have the sample size with each choice of tracks
 	cuts = []
 	for number, (tracks, pids) in enumerate(
 			ffmpeg_tracks(runner, possible[-1])):
 		for group, part in size_groups(runner, possible, tracks):
-			cuts.extend((number + cost, number, start, length, tracks, group)
+			cuts.extend((number + cost, number, (start, length, tracks, group))
 			            for cost, start, length in ffmpeg_cuts(
 			            	runner.timeline, srs_data.size * part,
 			            	runner.timeline.other_rate(pids)))
-	cuts.sort(key=lambda c: c[:2])
-	log("%d cuts to try" % len(cuts))
-
-	# 3) the exact length must be a whole number of seconds
-	for count, (_, _, start, estimate, tracks, group) in enumerate(cuts, 1):
-		if count % 50 == 0:
-			log("%d cuts tried" % count)
-		# with the option before the input there is more audio at the start
-		for seek_first in ((False, True) if start else (False,)):
-			length = whole_length(runner, group[0], tracks, seek_first,
-			                      start, estimate, srs_data.size)
-			if length is None:
-				continue
-			found = try_ffmpeg_cut(srs_data, runner, group, (
-				tracks, seek_first, start, length), log)
-			if found:
-				return found
-	return None
+	return cuts
 
 def size_groups(runner, ffmpegs, tracks):
 	"""Returns [([versions with about the same output size], part of the output
@@ -1498,6 +1568,10 @@ def describe_options(settings):
 def clock_text(seconds):
 	return "%d:%02d:%02d" % (seconds // 3600, seconds // 60 % 60, seconds % 60)
 
+def stream_log(log, name):
+	name = name.rsplit("/", 1)[-1]
+	return lambda message: log("%s %s" % (name, message))
+
 def main(argv=None):
 	parser = argparse.ArgumentParser(description=(
 		"Rebuild an .m2ts sample made with tsMuxeR or FFmpeg from an existing "
@@ -1513,7 +1587,8 @@ def main(argv=None):
 	parser.add_argument("--temp", help="folder for the temporary files: needs "
 		"space for the main stream up to the end of the sample")
 	parser.add_argument("--stream", help="name of the .m2ts file in the disc "
-		"image, e.g. 00001.m2ts (default: the largest)")
+		"image, e.g. 00001.m2ts (default: the largest and all others that "
+		"are at least half its size)")
 	parser.add_argument("-y", "--always-yes", action="store_true",
 		help="overwrite an existing sample")
 	args = parser.parse_args(argv)
@@ -1542,26 +1617,33 @@ def main(argv=None):
 		if not muxers:
 			raise RebuildError("The sample was made with %s: no %s executable "
 			                   "found, see tsmuxer_rebuild.md" % (tool, tool))
-		main_stream, languages, start_times = open_main(
-			args.main, args.stream)
-		log("Main stream: %s" % main_stream.name)
+		main_streams, start_times = open_main(args.main, args.stream)
+		log("Main stream: %s" % ", ".join(m.name for m, _ in main_streams))
 		with tempfile.TemporaryDirectory(prefix="tsmuxer_rebuild_",
 		                                 dir=args.temp) as folder:
-			workspace = Workspace(main_stream, folder)
+			searches = []
+			for number, (main_stream, languages) in enumerate(main_streams):
+				own_folder = os.path.join(folder, str(number))
+				os.mkdir(own_folder)
+				searches.append(StreamSearch(
+					Workspace(main_stream, own_folder), languages,
+					log if len(main_streams) == 1 else stream_log(
+						log, main_stream.name)))
 			if ffmpeg:
-				found = search_ffmpeg(srs_data, signature, workspace, muxers,
+				found = search_ffmpeg(srs_data, signature, searches, muxers,
 				                      log)
 			else:
-				found = search(srs_data, signature, workspace, muxers,
-				               languages, start_times, log)
+				found = search(srs_data, signature, searches, muxers,
+				               start_times, log)
+			runs = sum(s.workspace.runs for s in searches)
 			if not found:
 				raise RebuildError("No settings found that give this sample "
-				                   "(%d %s runs)" % (workspace.runs, tool))
+				                   "(%d %s runs)" % (runs, tool))
 			if not os.path.isdir(args.output):
 				os.makedirs(args.output)
 			shutil.move(found, result)
 		log("Rebuilt %s (CRC %08X, %d %s runs)" % (
-			result, srs_data.crc32, workspace.runs, tool))
+			result, srs_data.crc32, runs, tool))
 	except (RebuildError, EnvironmentError) as error:
 		print("%s" % error, file=sys.stderr)
 		return 1

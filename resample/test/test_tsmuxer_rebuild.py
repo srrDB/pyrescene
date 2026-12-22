@@ -291,7 +291,8 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			        b"\x11\x00\x05\x86\x61deu")
 			mpls = (b"MPLS0200" + struct.pack(">I", 12) + b"\x00" * 6 +
 			        b"\x00\x01" + b"\x00" * 16 + struct.pack(">I", 46493))
-			for name, data in (("STREAM/00001.m2ts", small),
+			for name, data in (("STREAM/00000.m2ts", b"x" * 10),
+			                   ("STREAM/00001.m2ts", small),
 			                   ("STREAM/00006.m2ts", large),
 			                   ("CLIPINF/00006.clpi", clpi),
 			                   ("PLAYLIST/00000.mpls", mpls)):
@@ -304,13 +305,22 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			                     (os.path.join(folder, "BDMV"), None),
 			                     (os.path.join(folder, "BDMV", "STREAM",
 			                                   "00006.m2ts"), None)):
-				main, languages, times = tr.open_main(path, wanted)
+				streams, times = tr.open_main(path, wanted)
+				names = [m.name[-10:] for m, _ in streams]
+				# not large enough for an episode: 00000
+				if wanted or path.endswith(".m2ts"):
+					self.assertEqual(["00006.m2ts"], names)
+				else:
+					self.assertEqual(["00001.m2ts", "00006.m2ts"], names)
+				for main, languages in streams[:-1]:
+					main.stream.close()
+				main, languages = streams[-1]
 				self.assertEqual([46493], times)
 				self.assertEqual("/BDMV/STREAM/00006.m2ts", main.name)
 				self.assertEqual(large, main.read(0, 5000))
 				self.assertEqual({0x1100: "deu"}, languages)
 				main.stream.close()
-			main, languages, _ = tr.open_main(folder, "00001")
+			((main, languages),), _ = tr.open_main(folder, "00001")
 			self.assertEqual((small, {}), (main.read(0, 5000), languages))
 			main.stream.close()
 			self.assertRaises(tr.RebuildError, tr.open_main, folder, "9")
@@ -392,6 +402,39 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertEqual([[1, 2, 3, 4], [1, 2, 3], [1, 2], [1, 3], [1], [1, 2]],
 		                 [pids for _, pids in options])
 		self.assertEqual((), options[-1][0])
+
+	def test_search_order(self):
+		# the best version for each episode before the other versions
+		class FakeWorkspace(object):
+			def clear(self):
+				pass
+		tried = []
+		def find_attempts(signature, current, muxers):
+			for start in (tr.CutStart(900, 0, 0.), tr.CutStart(899, 1, 0.)):
+				for number in (0, 1):
+					current.attempts.append((start, number, None, None))
+		def try_attempts(srs_data, signature, current, attempts):
+			for start, number, _, _ in attempts:
+				tried.append((current.log, start.seconds, number))
+		def try_custom_starts(srs_data, signature, current, start_times):
+			tried.append((current.log, "custom"))
+		names = ("find_attempts", "try_attempts", "try_custom_starts")
+		originals = [getattr(tr, name) for name in names]
+		try:
+			for name, fake in zip(names, (find_attempts, try_attempts,
+			                              try_custom_starts)):
+				setattr(tr, name, fake)
+			self.assertEqual(None, tr.search(None, None, [
+				tr.StreamSearch(FakeWorkspace(), {}, name) for name in "ab"],
+				[], [], None))
+		finally:
+			for name, original in zip(names, originals):
+				setattr(tr, name, original)
+		self.assertEqual(
+			[("a", 900, 0), ("b", 900, 0),
+			 ("a", 900, 1), ("a", 899, 0), ("a", 899, 1),
+			 ("b", 900, 1), ("b", 899, 0), ("b", 899, 1),
+			 ("a", "custom"), ("b", "custom")], tried)
 
 	def test_clip_languages(self):
 		streams = (b"\x10\x11\x05\x1b\x61\x30\x00\x00"
