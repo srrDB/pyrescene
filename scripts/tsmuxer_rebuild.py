@@ -42,6 +42,10 @@ creates the same file. This script searches for them:
     likely and earliest cut starts first: a late one needs a large part of
     the main file.
 
+Samples can also be one of the files that tsMuxeR makes with its split option.
+The step between the first two time stamps shows this. The main file is then
+split like that from its start, until the part that is the sample.
+
 tsMuxeR itself is not included, see build_tsmuxer.sh. Example:
   tsmuxer_rebuild.py sample.srs disc.iso -t ~/tsmuxer -o output/
 """
@@ -81,7 +85,9 @@ FIRST_PCR_DISTANCE = 22500
 FRAME_AFTER = "first frame after the cut start"  # until 2.8.0
 FRAME_BEFORE = "key frame before the cut start"  # e.g. 4.0.0
 AUDIO_AFTER = "first audio frame after the cut start"  # e.g. 2.20.0
+SPLIT_PART = "part of a split main file"
 MAX_AUDIO_FRAME = 0.035
+MAX_SPLIT_OPTIONS = 12
 CALIBRATION_STARTS = (7, 11, 16)
 TEST_SECONDS = 3
 MARGIN_SECONDS = 20  # main file data copied after the cut end
@@ -404,11 +410,13 @@ def parse_tracks(output):
 		                    fps.group(1) if fps else ""))
 	return tracks
 
-def make_meta(settings, source, start, end):
-	"""The settings file like tsMuxerGUI makes it. start, end: seconds"""
+def make_meta(settings, source, start, end, split=""):
+	"""The settings file like tsMuxerGUI makes it. start, end: seconds
+	split: option to split the output"""
+	options = split or "--cut-start=%dms" % (start * 1000)
 	lines = ["MUXOPT --no-pcr-on-video-pid --new-audio-pes%s --vbr "
-	         "--vbv-len=500 --cut-start=%dms --cut-end=%dms" % (
-	         settings.muxer.hdmv_option, start * 1000, end * 1000)]
+	         "--vbv-len=500 %s --cut-end=%dms" % (
+	         settings.muxer.hdmv_option, options, end * 1000)]
 	video_fps = next(t.fps for t in settings.tracks if t.codec[0] == "V")
 	for track in settings.tracks:
 		parts = [track.codec, '"%s"' % source]
@@ -447,23 +455,44 @@ class Workspace(object):
 				                   ((end - have) >> 20))
 			self.main.copy(self.source, end)
 
-	def mux(self, settings, start, end):
+	def _run(self, settings, start, end, split=""):
 		self.need(end + MARGIN_SECONDS)
 		self.runs += 1
+		for name in os.listdir(self.folder):
+			if name.startswith("sample."):
+				os.unlink(os.path.join(self.folder, name))
 		meta = os.path.join(self.folder, "sample.meta")
 		out = os.path.join(self.folder, "sample.m2ts")
-		if os.path.exists(out):
-			os.unlink(out)
 		with open(meta, "w", encoding="utf-8") as f:
-			f.write(make_meta(settings, self.source, start, end))
+			f.write(make_meta(settings, self.source, start, end, split))
 		run([settings.muxer.path, meta, out])
+		return out
+
+	def mux(self, settings, start, end):
+		out = self._run(settings, start, end)
 		return out if os.path.exists(out) else None
 
+	def split(self, settings, option, end):
+		"""Splits the main file up to end, returns the files."""
+		size = self.main.position_of(end)
+		if size > shutil.disk_usage(self.folder).free * 0.9:
+			raise RebuildError("Not enough disk space: %d MB needed" %
+			                   (size >> 20))
+		self._run(settings, 0, end, option)
+		return [os.path.join(self.folder, name)
+		        for name in sorted(os.listdir(self.folder))
+		        if re.match(r"sample\.split\.\d+\.m2ts$", name)]
+
 # search ----------------------------------------------------------------------
-def first_clock(head, pts_offset):
+def time_step(head):
+	"""Arrival time difference of the first two packets"""
+	return (struct.unpack_from(">I", head, PACKET)[0] -
+	        struct.unpack_from(">I", head)[0]) % ATS_WRAP
+
+def first_clock(head, pts_offset, distance=FIRST_PCR_DISTANCE):
 	"""27 MHz time in the main file of the first PCR, modulo ATS_WRAP"""
 	(ats,) = struct.unpack_from(">I", head)
-	clock = (ats & (ATS_WRAP - 1)) + FIRST_PCR_DISTANCE
+	clock = (ats & (ATS_WRAP - 1)) + distance
 	return (clock - (pts_offset - VBV) * 300) % ATS_WRAP
 
 def find_pts_offset(head):
@@ -475,14 +504,18 @@ def find_pts_offset(head):
 			return offset
 	return None
 
-def without_time(head):
-	"""The arrival time stamps of the first packets depend on the cut."""
-	return b"\x00" * 4 + head[4:PACKET] + b"\x00" * 4 + head[PACKET + 4:]
+def format_bytes(head):
+	"""Without the time stamps and continuity counters: these depend on the
+	cut start and on the previous parts of a split"""
+	result = bytearray(head)
+	for packet in range(0, len(result), PACKET):
+		result[packet:packet + 4] = b"\x00" * 4
+		result[packet + 7] &= 0xF0
+	return bytes(result)
 
 def same_format(head, signature):
 	return (len(head) >= len(signature) and
-	        without_time(head)[:len(signature)] ==
-	        without_time(signature)[:len(signature)])
+	        format_bytes(head[:len(signature)]) == format_bytes(signature))
 
 def frame_error(ticks, fps):
 	"""Distance in 90 kHz ticks to the time of the nearest video frame"""
@@ -515,7 +548,10 @@ def cut_starts(signature, fps, duration, pts_offset, behaviour=FRAME_AFTER):
 	39.8 seconds. Few of these times are also the time of a frame, or just
 	after a whole second for audio frames."""
 	result = {}
-	base = first_clock(signature, pts_offset)
+	distance = FIRST_PCR_DISTANCE
+	if behaviour == SPLIT_PART:
+		distance = 3 * time_step(signature)
+	base = first_clock(signature, pts_offset, distance)
 	while base < duration * CLOCK * 300:
 		ticks = base / 300.
 		base += ATS_WRAP
@@ -532,6 +568,8 @@ def cut_starts(signature, fps, duration, pts_offset, behaviour=FRAME_AFTER):
 		elif behaviour == FRAME_BEFORE:
 			before = int(ceil(seconds - 0.0001))
 			options = [(before + i, before - seconds) for i in range(3)]
+		elif behaviour == SPLIT_PART:
+			options = [(seconds, 0)]  # any key frame
 		else:
 			# frames before the first one in display order can be dropped:
 			# the cut can be some frames earlier
@@ -617,7 +655,8 @@ def test_cut(workspace, settings, start):
 
 def matching_formats(signature, workspace, muxer, tracks, languages):
 	"""Settings of a version that give the first 256 bytes of the sample,
-	except for the time stamps. Returns [(settings, time stamp offset)]"""
+	except for the time stamps.
+	Returns [(settings, time stamp offset, time step)]"""
 	result = []
 	for langs in ([languages, {}] if languages else [{}]):
 		selections = [tracks]
@@ -627,12 +666,12 @@ def matching_formats(signature, workspace, muxer, tracks, languages):
 			head = test_cut(workspace, settings, 0)
 			if len(head) < PACKET * 2:
 				continue
-			if head[4:PACKET] != signature[4:PACKET]:
+			if not same_format(head, signature[:PACKET]):
 				return result  # the PAT only depends on the version
 			if same_format(head, signature):
 				offset = find_pts_offset(head)
 				if offset is not None:
-					result.append((settings, offset))
+					result.append((settings, offset, time_step(head)))
 			elif selection is tracks:
 				selections.extend(itertools.islice(
 					track_subsets(head, signature, tracks), 32))
@@ -669,21 +708,29 @@ def search(srs_data, signature, workspace, muxers, languages, log):
 			continue
 		# 2) cut starts
 		starts = []
-		for settings, offset in formats:
-			behaviour = start_behaviour(workspace, settings, offset)
+		for settings, offset, step in formats:
+			if step != time_step(signature):
+				behaviour = SPLIT_PART
+			else:
+				behaviour = start_behaviour(workspace, settings, offset)
 			starts = cut_starts(signature, video[0].fps, duration, offset,
 			                    behaviour)
 			for start in starts:
 				attempts.append((start, number, settings, behaviour))
-		log("%s: possible, cut starts: %s" % (
-			name, ", ".join(clock_text(s.seconds) for s in starts) or "none"))
+		log("%s: possible, %s: %s" % (
+			name, "split part starts" if behaviour == SPLIT_PART
+			else "cut starts", ", ".join(clock_text(s.seconds) for s in starts) or "none"))
 
 	# 3) and 4) all versions with the most likely cut start first
 	attempts.sort(key=attempt_order)
 	ends = {}  # cut start -> cut ends, best guess first
-	for start, _, settings, _ in attempts:
-		found = try_cut(srs_data, signature, workspace, settings,
-		                start.seconds, int(ceil(duration)), ends, log)
+	for start, _, settings, behaviour in attempts:
+		if behaviour == SPLIT_PART:
+			found = try_split(srs_data, signature, workspace, settings,
+			                  start.seconds, log)
+		else:
+			found = try_cut(srs_data, signature, workspace, settings,
+			                start.seconds, int(ceil(duration)), ends, log)
 		if found:
 			return found
 	return None
@@ -742,15 +789,81 @@ def try_cut(srs_data, signature, workspace, settings, start, limit, ends,
 		log("%s: %s: no match" % (name, clock_text(start)))
 	return None
 
+def split_options(start, length, size):
+	"""Split settings that can have a part that starts at that time, most
+	likely first. length: about the duration of the sample in seconds"""
+	durations = []
+	for duration in range(5, int(length * 1.5) + 2):
+		# each part ends at the first key frame after the duration
+		parts = int(start // duration)
+		if any(start <= count * (duration + 2)
+		       for count in range(max(1, parts // 2), parts + 1)):
+			durations.append(duration)
+	durations.sort(key=lambda d: (d != 60, d % 30 != 0, d % 10 != 0,
+	                              d % 5 != 0, abs(d - length)))
+	sizes = []
+	for unit, factor in (("MB", 1000 ** 2), ("MiB", 1024 ** 2)):
+		# a part is a bit larger than the limit
+		for value in range(size // factor, int(size / 1.15 / factor), -1):
+			if value % 10 == 0:
+				sizes.append((value % 100 != 0, value % 50 != 0, value, unit))
+	options = ["--split-duration=%ds" % d for d in durations]
+	size_options = ["--split-size=%d%s" % s[2:] for s in sorted(sizes)]
+	# the default of the GUI, round sizes and then the less likely ones
+	half = MAX_SPLIT_OPTIONS // 2
+	return options[:half] + size_options[:half]
+
+def try_split(srs_data, signature, workspace, settings, start, log):
+	name = os.path.basename(settings.muxer.path)
+	minute = (workspace.main.position_of(start + 60) -
+	          workspace.main.position_of(start)) or 1
+	# tracks that are not in the sample make it longer
+	length = 60. * srs_data.size / minute
+	options = split_options(start, length, srs_data.size)
+	end = int(start + length * 1.5 + 30)
+	crc = None
+	matched = []  # options that have a part with the right start
+	for group in variants(settings):
+		for number, variant in enumerate(group):
+			if number and not matched:
+				break
+			for option in matched[:1] or options:
+				for part in workspace.split(variant, option, end):
+					with open(part, "rb") as f:
+						if f.read(len(signature)) != signature:
+							continue
+					size = os.path.getsize(part)
+					crc = file_crc(part) if size == srs_data.size else None
+					text = "%s: part %s with %s (%s)" % (
+						name, part.split(".")[-2], option,
+						describe_options(variant))
+					if crc == srs_data.crc32:
+						log(text)
+						return part
+					log("%s: %d bytes%s" % (text, size,
+						"" if crc is None else " CRC %08X" % crc))
+					# the best one is used for the other variants
+					if option not in matched:
+						matched.insert(0 if crc is not None else
+						               len(matched), option)
+				if matched and matched[0] == option and crc is not None:
+					break
+	if not matched:
+		log("%s: no split part starts at %s" % (name, clock_text(start)))
+	return None
+
 def describe(settings, start, end):
+	return "%s-%s (%s)" % (clock_text(start), clock_text(end),
+	                       describe_options(settings))
+
+def describe_options(settings):
 	video = next(t for t in settings.tracks if t.codec[0] == "V")
 	parts = ["fps=" + video.fps if settings.fps else "no fps"]
 	if settings.sei:
 		parts.append(settings.sei)
 	if any(t.delay for t in settings.tracks if t.codec[0] != "V"):
 		parts.append("timeshift" if settings.timeshift else "no timeshift")
-	return "%s-%s (%s)" % (clock_text(start), clock_text(end),
-	                       ", ".join(parts))
+	return ", ".join(parts)
 
 def clock_text(seconds):
 	return "%d:%02d:%02d" % (seconds // 3600, seconds // 60 % 60, seconds % 60)

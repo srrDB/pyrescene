@@ -73,6 +73,20 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			starts = tr.cut_starts(head, "23.976", 600, offset, behaviour)
 			self.assertEqual(61, starts[0].seconds, behaviour)
 
+	def test_split_part(self):
+		# first two time stamps of a real sample: part 11 of a 60 s split
+		head = bytearray(pat_pmt([]))
+		head[0:4] = struct.pack(">I", 0x32e590a8)
+		head[192:196] = struct.pack(">I", 0x32e5913c)
+		self.assertEqual(148, tr.time_step(bytes(head)))
+		starts = tr.cut_starts(bytes(head), "23.976", 5700, 378000000,
+		                       tr.SPLIT_PART)
+		self.assertEqual(604.312, round(starts[0].seconds, 3))
+		options = tr.split_options(starts[0].seconds, 61, 225810432)
+		self.assertEqual("--split-duration=60s", options[0])
+		self.assertTrue("--split-size=200MB" in options, options)
+		self.assertTrue(len(options) <= tr.MAX_SPLIT_OPTIONS)
+
 	def test_attempt_order(self):
 		late = (tr.CutStart(7557, 0, 0.), 1, None, tr.FRAME_AFTER)
 		early = (tr.CutStart(240, 0, 0.5), 2, None, tr.FRAME_AFTER)
@@ -95,6 +109,10 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertTrue(tr.same_format(head, other[:256]))
 		self.assertFalse(tr.same_format(head, other[:204] + b"\x55"))
 		self.assertFalse(tr.same_format(b"", other[:256]))
+		# continuity counters go on in the next part of a split
+		other = bytearray(other)
+		other[7], other[199] = 0x05, 0x15
+		self.assertTrue(tr.same_format(head, bytes(other[:256])))
 
 	def test_variants(self):
 		tracks = tr.parse_tracks(PROBE)
