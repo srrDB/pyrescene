@@ -24,7 +24,8 @@
 # FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 # OTHER DEALINGS IN THE SOFTWARE.
 
-"""Rebuild .m2ts samples that were cut with tsMuxeR from an existing SRS.
+"""Rebuild .m2ts samples that were cut with tsMuxeR or FFmpeg from an existing
+SRS.
 
 Such a sample is not a byte exact cut of the disc, so srs.py can't find it.
 tsMuxeR is deterministic though: the same version with the same settings
@@ -51,8 +52,15 @@ the start time of a playlist when that is opened, and it can be entered. When
 nothing else is found, the start times of the playlists on the disc and all
 whole seconds are tried.
 
-tsMuxeR itself is not included. setup_tsmuxer.ps1 downloads the versions with
-different output on Windows, build_tsmuxer.sh builds them on macOS and Linux.
+Samples made with FFmpeg ("-c copy") have its name in the signature, but nothing
+that tells the cut start. For each round cut start the length follows from the
+sample size and the bitrate of the main file. The most round ones that fit are
+tried first: a test cut shows the exact length, which must be a whole number of
+seconds. Only the start of the main file and the part with the cut are copied.
+
+tsMuxeR and FFmpeg are not included. setup_tsmuxer.ps1 downloads the tsMuxeR
+versions with different output on Windows, build_tsmuxer.sh and build_ffmpeg.sh
+build the versions on macOS and Linux.
 
 Example:
   tsmuxer_rebuild.py sample.srs disc.iso -t ~/tsmuxer -o output/
@@ -68,7 +76,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import namedtuple
+from collections import Counter, namedtuple
 from math import ceil, floor
 from zlib import crc32
 
@@ -105,6 +113,13 @@ MAX_START_TIME = 2 ** 31 - 1  # limit of the GUI
 MAX_FIRST_FRAME = 0.5
 CALIBRATION_STARTS = (7, 11, 16)
 TEST_SECONDS = 3
+# FFmpeg samples
+TIMELINE_STEP = 1 << 23
+CALIBRATION_SECONDS = 10
+LEAD_SECONDS = 10  # main file data copied before the cut start
+MAX_ESTIMATE_ERROR = 0.03
+MAX_LENGTH_ERROR = 0.2
+MAX_SIZE_DIFFERENCE = 0.002  # between similar versions
 MARGIN_SECONDS = 20  # main file data copied after the cut end
 
 Track = namedtuple("Track", "pid codec delay fps")
@@ -435,8 +450,12 @@ def is_muxer_name(name):
 	return bool(re.match(r"(?i)tsmuxer", name) and
 	            not re.search(r"(?i)gui|\.[a-z]\w*$", name))
 
-def find_muxers(paths):
-	muxers = []
+def is_ffmpeg_name(name):
+	"""ffmpeg, ffmpeg.exe, ffmpeg-2.7"""
+	return bool(re.match(r"(?i)ffmpeg(-?n?[\d.]+)?(\.exe)?$", name))
+
+def find_executables(paths, is_name):
+	"""Yields (absolute path, name to show)"""
 	for path in paths:
 		nested = []
 		found = [path]
@@ -446,7 +465,7 @@ def find_muxers(paths):
 			for root, folders, names in os.walk(path):
 				folders.sort()
 				found = sorted(os.path.join(root, name) for name in names
-				               if is_muxer_name(name))
+				               if is_name(name))
 				if found and root == path:
 					break
 				if root != path:
@@ -456,26 +475,44 @@ def find_muxers(paths):
 		for exe in found:
 			if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
 				continue
-			try:
-				usage = run([os.path.abspath(exe)])
-			except OSError as error:  # e.g. made for another system
-				print("Skipping %s: %s" % (exe, error))
-				continue
-			if "--no-hdmv-descriptor" in usage:
-				option = ""  # default
-			elif "--hdmv-descriptor" in usage:
-				option = " --hdmv-descriptors"
-			else:
-				option = ""  # versions before the option always add them
 			# downloaded versions have the same name in different folders
 			name = os.path.basename(exe)
 			if exe in nested or not os.path.isdir(path):
 				folder = os.path.basename(os.path.dirname(
 					os.path.abspath(exe)))
-				if re.match(r"(?i)tsmuxer(\.exe)?$", name):
+				if re.match(r"(?i)(tsmuxer|ffmpeg)(\.exe)?$", name):
 					name = folder + "/" + name
-			muxers.append(Muxer(os.path.abspath(exe), option, name))
-	return muxers
+			yield os.path.abspath(exe), name
+
+def usage_text(exe, *arguments):
+	try:
+		return run([exe] + list(arguments))
+	except OSError as error:  # e.g. made for another system
+		print("Skipping %s: %s" % (exe, error))
+		return None
+
+def find_muxers(paths):
+	muxers = []
+	for exe, name in find_executables(paths, is_muxer_name):
+		usage = usage_text(exe)
+		if usage is None:
+			continue
+		if "--no-hdmv-descriptor" in usage:
+			option = ""  # default
+		elif "--hdmv-descriptor" in usage:
+			option = " --hdmv-descriptors"
+		else:
+			option = ""  # versions before the option always add them
+		muxers.append(Muxer(exe, option, name))
+	# used for most samples that aren't made with 2.6.15, which has another
+	# output format
+	return sorted(muxers, key=lambda m: not re.search(
+		r"(?<![\d.])2\.7\.0(?!\.?\d)", m.name))
+
+def find_ffmpegs(paths):
+	return [Muxer(exe, "", name)
+	        for exe, name in find_executables(paths, is_ffmpeg_name)
+	        if "ffmpeg version" in (usage_text(exe, "-version") or "").lower()]
 
 def run(command, folder=None):
 	result = subprocess.run(command, stdout=subprocess.PIPE,
@@ -1065,6 +1102,384 @@ def try_split(srs_data, signature, workspace, settings, start, log):
 		log("%s: no split part starts at %s" % (name, clock_text(start)))
 	return None
 
+# FFmpeg ----------------------------------------------------------------------
+def is_ffmpeg_sample(signature):
+	"""The first packet has the names FFmpeg gives to the service."""
+	return (len(signature) >= PACKET and signature[4:7] == b"\x47\x40\x11" and
+	        b"FFmpeg" in signature[:PACKET])
+
+class Timeline(object):
+	"""Positions in the main stream for each time, without reading it all"""
+	def __init__(self, main):
+		self.points = [(0., 0)]  # seconds, position
+		self.packets = Counter()  # (high byte with flags, low byte) of the PID
+		first = main.clock_at(0)
+		position = TIMELINE_STEP
+		while first is not None and position < main.size:
+			position -= position % PACKET
+			data = main.read(position, PACKET * 2048)
+			self.packets.update(zip(data[5::PACKET], data[6::PACKET]))
+			for offset, pcr in clocks(data):
+				seconds = ((pcr - first) % 2 ** 33) / float(CLOCK)
+				if self.points[-1][0] < seconds < 2 ** 32 / CLOCK:
+					self.points.append((seconds, position + offset))
+				break
+			position += TIMELINE_STEP
+		self.duration = self.points[-1][0]
+
+	def position(self, seconds):
+		return self._interpolate(seconds, 0)
+
+	def _interpolate(self, value, column):
+		points = self.points
+		low, high = 0, len(points) - 1
+		if high == 0 or value >= points[high][column]:
+			return points[high][1 - column]
+		while high - low > 1:
+			middle = (low + high) // 2
+			if points[middle][column] <= value:
+				low = middle
+			else:
+				high = middle
+		a, b = points[low], points[high]
+		part = (value - a[column]) / float(b[column] - a[column])
+		return a[1 - column] + part * (b[1 - column] - a[1 - column])
+
+	def other_rate(self, pids):
+		"""Bytes each second of everything but these tracks"""
+		other = sum(count for (high, low), count in self.packets.items()
+		            if (high & 0x1F) << 8 | low not in pids)
+		return (float(other) / (sum(self.packets.values()) or 1) *
+		        self.points[-1][1] / (self.duration or 1))
+
+	def size(self, start, length, other_rate):
+		return (self.position(start + length) - self.position(start) -
+		        other_rate * length)
+
+	def length(self, start, size, other_rate):
+		"""Seconds from the start that give that size, None if there is not
+		enough left."""
+		low, high = 0., self.duration - start
+		if self.size(start, high, other_rate) < size:
+			return None
+		while high - low > 0.05:
+			middle = (low + high) / 2
+			if self.size(start, middle, other_rate) < size:
+				low = middle
+			else:
+				high = middle
+		return high
+
+def ffmpeg_cuts(timeline, size, other_rate):
+	"""Returns [(cost, cut start, estimated length)], the most round and best
+	fitting cuts first."""
+	cuts = []
+	for start in range(0, int(timeline.duration), 5):
+		length = timeline.length(start, size, other_rate)
+		if length is None or length < 1:
+			continue
+		cost = next(c for c, step in enumerate((60, 30, 10, 5))
+		            if start % step == 0)
+		# how much the size of a cut with a round length differs
+		length_cost, error, longest = 3, 0, length
+		for number, step in enumerate((60, 30, 10)):
+			whole = max(1, int(round(length / step))) * step
+			error = abs(timeline.size(start, whole, other_rate) / size - 1)
+			if error <= MAX_ESTIMATE_ERROR:
+				length_cost, longest = number, max(length, whole)
+				break
+		cuts.append((cost + length_cost, error, start, longest))
+	return [(cost, start, length)
+	        for cost, _, start, length in sorted(cuts)]
+
+def output_pids(head):
+	"""Returns (PID of the PMT, PID of the first track) of an FFmpeg sample:
+	these depend on the version."""
+	pmt = None
+	for o in range(0, len(head) - PACKET + 1, PACKET):
+		pid = (head[o + 5] & 0x1F) << 8 | head[o + 6]
+		if pid == 0 and pmt is None:
+			pmt = (head[o + 19] & 0x1F) << 8 | head[o + 20]
+		elif pid == pmt:
+			entries = parse_pmt(b"\x00" * PACKET + head[o:o + PACKET])[1]
+			if entries:
+				return pmt, (entries[0][1] & 0x1F) << 8 | entries[0][2]
+	return pmt, None
+
+def sample_packets(path):
+	"""Yields (position, data) of the file"""
+	position = 0
+	with open(path, "rb") as f:
+		for data in iter(lambda: f.read(PACKET * 32768), b""):
+			yield position, data
+			position += len(data)
+
+def track_size(path):
+	"""Size of the packets with tracks: without the tables FFmpeg repeats"""
+	packets = Counter()
+	pmt = None
+	for position, data in sample_packets(path):
+		if position == 0:
+			pmt = output_pids(data[:PACKET * 64])[0]
+		packets.update(zip(data[5::PACKET], data[6::PACKET]))
+	return PACKET * sum(count for (high, low), count in packets.items()
+	                    if 0x1F < (high & 0x1F) << 8 | low < 0x1FFF and
+	                    (high & 0x1F) << 8 | low != pmt)
+
+def last_video_time(path, video, end):
+	"""DTS of the last video frame that starts before that position"""
+	high, low = 0x40 | video >> 8, video & 0xFF
+	window = PACKET * 8192
+	with open(path, "rb") as f:
+		while end > 0:
+			begin = max(0, end - window)
+			f.seek(begin)
+			data = f.read(end - begin)
+			for o in range(len(data) - PACKET, -1, -PACKET):
+				if data[o + 6] != low or data[o + 5] & 0x5F != high:
+					continue  # other track or not the start of a frame
+				start = o + 8
+				if data[o + 7] & 0x20:
+					start += 1 + data[o + 8]
+				flags = data[start + 7] >> 6
+				if flags >= 2:
+					return read_pts(data, start + (14 if flags == 3 else 9))
+			end = begin
+	return None
+
+def exact_length(path, length, size):
+	"""Length of the cut that has the wanted size, None when the file is too
+	small. path: a cut with the given length"""
+	end = os.path.getsize(path)
+	if end < size:
+		return None
+	with open(path, "rb") as f:
+		video = output_pids(f.read(PACKET * 64))[1]
+	if video is None:
+		return None
+	last = last_video_time(path, video, end)
+	at_size = last_video_time(path, video, size)
+	if last is None or at_size is None:
+		return None
+	return length - (last - at_size) % 2 ** 33 / float(CLOCK)
+
+class FFmpegWorkspace(object):
+	"""Runs FFmpeg on the start of the main stream followed by the part with
+	the cut. The times count from the start of the used tracks, so FFmpeg needs
+	the start too. It must not correct the jump in time after it."""
+	def __init__(self, workspace, timeline):
+		self.main = workspace.main
+		self.folder = workspace.folder
+		self.head = os.path.getsize(workspace.source)
+		self.source = workspace.source
+		self.timeline = timeline
+		self.part = None
+		self.runs = 0
+
+	def need(self, start, end):
+		begin = int(self.timeline.position(max(0, start - LEAD_SECONDS)))
+		stop = min(self.main.size, int(self.timeline.position(end + 5)) +
+		           TIMELINE_STEP)
+		begin = max(self.head, begin - begin % (PACKET * 32))
+		if self.part and self.part[0] == begin and self.part[1] >= stop:
+			return
+		if stop - begin > shutil.disk_usage(self.folder).free * 0.9:
+			raise RebuildError("Not enough disk space: %d MB needed" %
+			                   ((stop - begin) >> 20))
+		self.part = None
+		with open(self.source, "r+b") as f:
+			f.truncate(self.head)
+			f.seek(self.head)
+			position = begin
+			while position < stop:
+				data = self.main.read(position, min(1 << 24, stop - position))
+				if not data:
+					raise RebuildError("Main file is incomplete")
+				f.write(data)
+				position += len(data)
+		self.part = begin, stop
+
+	def cut(self, ffmpeg, tracks, seek_first, start, length):
+		"""Returns the path of the sample or None."""
+		self.need(start, start + length)
+		self.runs += 1
+		out = os.path.join(self.folder, "sample.m2ts")
+		if os.path.exists(out):
+			os.unlink(out)
+		seek = ["-ss", str(start)] if start else []
+		source = ["-i", os.path.basename(self.source)]
+		if not seek_first:
+			# reads over the jump. This changes the end of the cut in some
+			# versions when it is used with the seek option first.
+			source = ["-dts_delta_threshold", "1000000"] + source
+		run([ffmpeg.path, "-v", "quiet", "-y"] +
+		    (seek + source if seek_first else source + seek) +
+		    ["-t", str(length)] + list(tracks) +
+		    ["-c", "copy", os.path.basename(out)], self.folder)
+		return out if os.path.exists(out) else None
+
+def main_tracks(head):
+	"""Returns (PIDs of the video, audio and other tracks) in their order in
+	the start of the main file."""
+	video, audio, other = [], [], []
+	for o in range(0, len(head) - PACKET + 1, PACKET):
+		if head[o + 5:o + 7] == b"\x41\x00":  # PMT of a Blu-ray disc
+			for entry in parse_pmt(b"\x00" * PACKET + head[o:o + PACKET])[1]:
+				kind = (video if entry[0] in (0x02, 0x1B, 0x20, 0x24, 0xEA)
+				        else other if entry[0] in (0x90, 0x91, 0x92)
+				        else audio)
+				kind.append((entry[1] & 0x1F) << 8 | entry[2])
+			break
+	return video, audio, other
+
+def ffmpeg_track_options(video, audio, other):
+	"""Yields (options, PIDs of these tracks). The default is the last one:
+	its audio track is the one that gives the same size."""
+	first = ("-map", "0:v:0")
+	if len(video) > 1 or other:
+		yield ("-map", "0"), video + audio + other
+	if len(audio) > 1:
+		yield first + ("-map", "0:a"), video[:1] + audio
+	for number, pid in enumerate(audio):
+		yield first + ("-map", "0:a:%d" % number), video[:1] + [pid]
+	yield first, video[:1]
+	yield (), video[:1] + audio[:1]
+
+def ffmpeg_tracks(runner, ffmpeg):
+	"""Returns [(options, PIDs)], most likely first and without the ones that
+	are the same as the default."""
+	found = {}
+	order = []
+	for options, pids in ffmpeg_track_options(*main_tracks(
+			runner.main.read(0, PACKET * 64))):
+		out = runner.cut(ffmpeg, options, False, 0, CALIBRATION_SECONDS)
+		size = track_size(out) if out else 0
+		if not size:
+			continue
+		if options or size not in found:
+			order.append(size)
+			found.setdefault(size, (options, pids))
+		else:
+			found[size] = options, found[size][1]
+			order.append(size)
+	# the default first
+	order = order[-1:] + order[:-1]
+	return [found[size] for number, size in enumerate(order)
+	        if size not in order[:number]]
+
+def ffmpeg_command(ffmpeg, tracks, seek_first, start, length):
+	return "%s %s -t %s %s-c copy" % (
+		ffmpeg.name, ("-ss %s -i INPUT" if seek_first else "-i INPUT -ss %s") %
+		clock_text(start), length, "".join(t + " " for t in tracks))
+
+def search_ffmpeg(srs_data, signature, workspace, ffmpegs, log):
+	workspace.need(MARGIN_SECONDS)
+	timeline = Timeline(workspace.main)
+	runner = FFmpegWorkspace(workspace, timeline)
+	try:
+		return find_ffmpeg_cut(srs_data, signature, runner, ffmpegs, log)
+	finally:
+		workspace.runs = runner.runs
+
+def find_ffmpeg_cut(srs_data, signature, runner, ffmpegs, log):
+	# 1) versions
+	possible = []
+	for ffmpeg in ffmpegs:
+		out = runner.cut(ffmpeg, (), False, 0, CALIBRATION_SECONDS)
+		head = b""
+		if out:
+			with open(out, "rb") as f:
+				head = f.read(len(signature))
+		same = same_format(head, signature)
+		log("%s: %s" % (ffmpeg.name, "possible" if same else
+			"other output format" if head else "main stream not supported"))
+		if same:
+			possible.append(ffmpeg)
+	if not possible:
+		return None
+
+	# 2) cuts that can have the sample size with each choice of tracks
+	cuts = []
+	for number, (tracks, pids) in enumerate(
+			ffmpeg_tracks(runner, possible[-1])):
+		for group, part in size_groups(runner, possible, tracks):
+			cuts.extend((number + cost, number, start, length, tracks, group)
+			            for cost, start, length in ffmpeg_cuts(
+			            	runner.timeline, srs_data.size * part,
+			            	runner.timeline.other_rate(pids)))
+	cuts.sort(key=lambda c: c[:2])
+	log("%d cuts to try" % len(cuts))
+
+	# 3) the exact length must be a whole number of seconds
+	for count, (_, _, start, estimate, tracks, group) in enumerate(cuts, 1):
+		if count % 50 == 0:
+			log("%d cuts tried" % count)
+		# with the option before the input there is more audio at the start
+		for seek_first in ((False, True) if start else (False,)):
+			length = whole_length(runner, group[0], tracks, seek_first,
+			                      start, estimate, srs_data.size)
+			if length is None:
+				continue
+			found = try_ffmpeg_cut(srs_data, runner, group, (
+				tracks, seek_first, start, length), log)
+			if found:
+				return found
+	return None
+
+def size_groups(runner, ffmpegs, tracks):
+	"""Returns [([versions with about the same output size], part of the output
+	that is tracks)]. The newest version first: the oldest ones can't copy
+	subtitles and make larger files with some audio."""
+	groups = []
+	for ffmpeg in reversed(ffmpegs):
+		out = runner.cut(ffmpeg, tracks, False, 0, CALIBRATION_SECONDS)
+		size = os.path.getsize(out) if out else 0
+		if not size:
+			continue
+		for group in groups:
+			if abs(group[0] - size) < size * MAX_SIZE_DIFFERENCE:
+				group[1].append(ffmpeg)
+				break
+		else:
+			groups.append((size, [ffmpeg], float(track_size(out)) / size))
+	return [group[1:] for group in groups]
+
+def whole_length(runner, ffmpeg, tracks, seek_first, start, estimate, wanted):
+	"""Length of the cut with the wanted size, None if that is not a whole
+	number of seconds"""
+	length = int(ceil(estimate * (1 + MAX_ESTIMATE_ERROR))) + 2
+	for _ in range(2):
+		out = runner.cut(ffmpeg, tracks, seek_first, start, length)
+		size = os.path.getsize(out) if out else 0
+		if not size:
+			return None
+		if size >= wanted:
+			break
+		length = int(length * 1.1 * wanted / size) + 2
+	exact = exact_length(out, length, wanted)
+	if exact is None:
+		return None
+	whole = int(round(exact))
+	return (whole if whole > 0 and abs(exact - whole) <= MAX_LENGTH_ERROR
+	        else None)
+
+def try_ffmpeg_cut(srs_data, runner, ffmpegs, cut, log):
+	for number, ffmpeg in enumerate(ffmpegs):
+		out = runner.cut(ffmpeg, *cut)
+		size = os.path.getsize(out) if out else 0
+		if (number == 0 and abs(size - srs_data.size) >
+		    srs_data.size * MAX_SIZE_DIFFERENCE):
+			return None  # the others don't differ that much
+		if size != srs_data.size:
+			continue
+		crc = file_crc(out)
+		text = ffmpeg_command(ffmpeg, *cut)
+		if crc == srs_data.crc32:
+			log(text)
+			return out
+		log("%s: %d bytes CRC %08X" % (text, srs_data.size, crc))
+	return None
+
 def describe(settings, start, end):
 	return "%s-%s (%s)" % (clock_text(start), clock_text(end),
 	                       describe_options(settings))
@@ -1085,14 +1500,15 @@ def clock_text(seconds):
 
 def main(argv=None):
 	parser = argparse.ArgumentParser(description=(
-		"Rebuild an .m2ts sample made with tsMuxeR from an existing .srs "
-		"file by trying tsMuxeR versions and settings."))
+		"Rebuild an .m2ts sample made with tsMuxeR or FFmpeg from an existing "
+		".srs file by trying versions and settings."))
 	parser.add_argument("srs", help="the .srs file of the sample")
 	parser.add_argument("main", help="disc image, folder of an extracted "
 		"disc image, .m2ts file or first RAR")
 	parser.add_argument("-t", "--tsmuxer", action="append", required=True,
-		help="tsMuxeR executable or a folder with several versions. "
-		"Can be used more than once: tried in this order.")
+		help="tsMuxeR or FFmpeg executable or a folder with several versions. "
+		"Can be used more than once: tried in this order, but tsMuxeR 2.7.0 "
+		"always first.")
 	parser.add_argument("-o", "--output", default=".", help="output folder")
 	parser.add_argument("--temp", help="folder for the temporary files: needs "
 		"space for the main stream up to the end of the sample")
@@ -1113,31 +1529,39 @@ def main(argv=None):
 		srs_data, tracks = sample_class_factory(
 			FileType.STREAM).load_srs(args.srs)
 		signature = bytes(tracks[1].signature_bytes)
-		if len(signature) < PACKET or signature[4:7] != b"\x47\x40\x00":
-			raise RebuildError("The sample was not made with tsMuxeR")
+		ffmpeg = is_ffmpeg_sample(signature)
+		if not ffmpeg and (len(signature) < PACKET or
+		                   signature[4:7] != b"\x47\x40\x00"):
+			raise RebuildError("The sample was not made with tsMuxeR or FFmpeg")
 		result = os.path.join(args.output, os.path.basename(
 			srs_data.name.replace("\\", "/")))
 		if os.path.exists(result) and not args.always_yes:
 			raise RebuildError("%s exists already (-y to overwrite)" % result)
-		muxers = find_muxers(args.tsmuxer)
+		tool = "FFmpeg" if ffmpeg else "tsMuxeR"
+		muxers = (find_ffmpegs if ffmpeg else find_muxers)(args.tsmuxer)
 		if not muxers:
-			raise RebuildError("No tsMuxeR executable found")
+			raise RebuildError("The sample was made with %s: no %s executable "
+			                   "found, see tsmuxer_rebuild.md" % (tool, tool))
 		main_stream, languages, start_times = open_main(
 			args.main, args.stream)
 		log("Main stream: %s" % main_stream.name)
 		with tempfile.TemporaryDirectory(prefix="tsmuxer_rebuild_",
 		                                 dir=args.temp) as folder:
 			workspace = Workspace(main_stream, folder)
-			found = search(srs_data, signature, workspace, muxers, languages,
-			               start_times, log)
+			if ffmpeg:
+				found = search_ffmpeg(srs_data, signature, workspace, muxers,
+				                      log)
+			else:
+				found = search(srs_data, signature, workspace, muxers,
+				               languages, start_times, log)
 			if not found:
 				raise RebuildError("No settings found that give this sample "
-				                   "(%d tsMuxeR runs)" % workspace.runs)
+				                   "(%d %s runs)" % (workspace.runs, tool))
 			if not os.path.isdir(args.output):
 				os.makedirs(args.output)
 			shutil.move(found, result)
-		log("Rebuilt %s (CRC %08X, %d tsMuxeR runs)" % (
-			result, srs_data.crc32, workspace.runs))
+		log("Rebuilt %s (CRC %08X, %d %s runs)" % (
+			result, srs_data.crc32, workspace.runs, tool))
 	except (RebuildError, EnvironmentError) as error:
 		print("%s" % error, file=sys.stderr)
 		return 1

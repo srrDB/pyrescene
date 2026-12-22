@@ -108,7 +108,7 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			finally:
 				sys.stdout = output
 			if os.name != "nt":
-				self.assertEqual(["2.6.12/tsMuxeR.exe", "2.7.0/tsMuxeR.exe"],
+				self.assertEqual(["2.7.0/tsMuxeR.exe", "2.6.12/tsMuxeR.exe"],
 				                 [m.name for m in muxers])
 			else:  # none of these files are Windows programs
 				self.assertEqual([], muxers)
@@ -241,7 +241,7 @@ class TestTsmuxerRebuild(unittest.TestCase):
 				os.chmod(path, 0o755)
 			found = [os.path.basename(m.path)
 			         for m in tr.find_muxers([folder])]
-			self.assertEqual(["tsmuxer-2.6.15", "tsmuxer-2.7.0"], found)
+			self.assertEqual(["tsmuxer-2.7.0", "tsmuxer-2.6.15"], found)
 			found = tr.find_muxers([os.path.join(folder, "build-2.7.0")])
 			self.assertEqual(1, len(found))
 		finally:
@@ -316,6 +316,82 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			self.assertRaises(tr.RebuildError, tr.open_main, folder, "9")
 		finally:
 			shutil.rmtree(folder)
+
+	def test_ffmpeg_names(self):
+		for name in ("ffmpeg", "ffmpeg.exe", "ffmpeg-2.7", "ffmpeg-n4.2.11"):
+			self.assertTrue(tr.is_ffmpeg_name(name), name)
+		for name in ("ffmpeg-source", "build-ffmpeg-2.7", "ffmpeg-2.7.log",
+		             "tsmuxer-2.7.0", "ffmpeg_g"):
+			self.assertFalse(tr.is_ffmpeg_name(name), name)
+
+	def test_ffmpeg_signature(self):
+		sdt = (b"\x0d\x9e\xe2\x02\x47\x40\x11\x10\x00\x42\xf0\x25\x00\x01"
+		       b"\xc1\x00\x00\x00\x01\xff\x00\x01\xfc\x80\x14\x48\x12\x01"
+		       b"\x06FFmpeg\x09Service01").ljust(256, b"\xff")
+		self.assertTrue(tr.is_ffmpeg_sample(sdt))
+		self.assertFalse(tr.is_ffmpeg_sample(sdt.replace(b"FF", b"XX")))
+		self.assertFalse(tr.is_ffmpeg_sample(pat_pmt([])))
+
+	def test_ffmpeg_cuts(self):
+		# 100 bytes each second, 200 between 600 and 660; 10 not used
+		timeline = tr.Timeline.__new__(tr.Timeline)
+		timeline.points = [(0., 0), (600., 60000), (660., 72000),
+		                   (1200., 126000)]
+		timeline.duration = 1200.
+		self.assertEqual(66000, timeline.position(630))
+		cuts = tr.ffmpeg_cuts(timeline, 190 * 60, 10)
+		cost, start, length = cuts[0]
+		self.assertEqual((0, 600), (cost, start))
+		self.assertAlmostEqual(60, length, delta=0.1)
+		# not enough left
+		self.assertTrue(all(c[1] < 1075 for c in cuts))
+
+	def test_ffmpeg_output(self):
+		# old versions and 4.3 and later have other PIDs
+		for pmt, video, audio in ((0x1000, 0x100, 0x101),
+		                          (0x100, 0x1011, 0x1100)):
+			def packet(pid, payload, start=0x40):
+				return (b"\x00" * 4 + struct.pack(
+					">BHB", 0x47, start << 8 | pid, 0x10) +
+					payload).ljust(192, b"\xff")
+			pat = packet(0, b"\x00\x00\xb0\x0d\x00\x01\xc1\x00\x00\x00\x01" +
+			             struct.pack(">H", 0xE000 | pmt))
+			entries = b"".join(struct.pack(">BHH", kind, 0xE000 | pid, 0xF000)
+			                   for kind, pid in ((0x1b, video), (0x82, audio)))
+			table = packet(pmt, struct.pack(
+				">BBHHBBBHH", 0, 2, 0xB000 | len(entries) + 13, 1, 0xC1, 0, 0,
+				0xE000 | video, 0xF000) + entries)
+			data = packet(0x11, b"") + pat + table
+			for second in range(1, 11):
+				ticks = second * 90000
+				data += packet(video, b"\x00\x00\x01\xe0\x00\x00\x80\x80\x05" +
+					bytes(bytearray((0x21 | ticks >> 29 & 14, ticks >> 22 & 255,
+					ticks >> 14 & 254 | 1, ticks >> 7 & 255,
+					ticks << 1 & 254 | 1))))
+				data += packet(video, b"", 0) + packet(audio, b"")
+			self.assertEqual((pmt, video), tr.output_pids(data))
+			fd, path = tempfile.mkstemp()
+			try:
+				with os.fdopen(fd, "wb") as f:
+					f.write(data)
+				self.assertEqual(30 * 192, tr.track_size(path))
+				# three packets each second, after the first three
+				for second, end in ((None, 3), (1, 4), (6, 21), (7, 22),
+				                    (10, 33)):
+					self.assertEqual(
+						second and second * 90000,
+						tr.last_video_time(path, video, end * 192))
+				self.assertAlmostEqual(6, tr.exact_length(path, 10, 21 * 192))
+				self.assertEqual(None, tr.exact_length(
+					path, 10, len(data) + 192))
+			finally:
+				os.unlink(path)
+
+	def test_ffmpeg_tracks(self):
+		options = list(tr.ffmpeg_track_options([1], [2, 3], [4]))
+		self.assertEqual([[1, 2, 3, 4], [1, 2, 3], [1, 2], [1, 3], [1], [1, 2]],
+		                 [pids for _, pids in options])
+		self.assertEqual((), options[-1][0])
 
 	def test_clip_languages(self):
 		streams = (b"\x10\x11\x05\x1b\x61\x30\x00\x00"
