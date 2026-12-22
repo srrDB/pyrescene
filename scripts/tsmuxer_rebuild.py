@@ -906,11 +906,19 @@ def search(srs_data, signature, searches, muxers, start_times, log):
 		return [a for a in current.attempts
 		        if a[:2] != current.attempts[0][:2]]
 
+	def skipped_attempts(current):
+		# the quick pass tries everything for a split
+		return [a for a in first_attempts(current) if a[3] != SPLIT_PART]
+
 	# 3) and 4) the most likely version and cut start for all main streams
-	# first: another version often gives the same wrong size
-	for choose in (first_attempts, other_attempts):
+	# first: other settings and versions often give the same wrong size
+	passes = [(first_attempts, False), (other_attempts, False)]
+	if len(searches) > 1:
+		passes[:1] = [(first_attempts, True), (skipped_attempts, False)]
+	for choose, quick in passes:
 		for current in searches:
-			found = try_attempts(srs_data, signature, current, choose(current))
+			found = try_attempts(srs_data, signature, current, choose(current),
+			                     quick)
 			if found:
 				return found
 			if len(searches) > 1:
@@ -972,7 +980,7 @@ def find_attempts(signature, current, muxers):
 
 	attempts.sort(key=attempt_order)
 
-def try_attempts(srs_data, signature, current, attempts):
+def try_attempts(srs_data, signature, current, attempts, quick=False):
 	for start, _, settings, behaviour in attempts:
 		if behaviour == SPLIT_PART:
 			found = try_split(srs_data, signature, current.workspace, settings,
@@ -980,7 +988,7 @@ def try_attempts(srs_data, signature, current, attempts):
 		else:
 			found = try_cut(srs_data, signature, current.workspace, settings,
 			                start.seconds, int(ceil(current.duration)),
-			                current.ends, current.log)
+			                current.ends, current.log, quick)
 		if found:
 			return found
 	return None
@@ -1058,7 +1066,9 @@ def variants(settings):
 		                    "forceSEI, contSPS") if avc else ("",))]
 
 def try_cut(srs_data, signature, workspace, settings, start, limit, ends,
-            log):
+            log, quick=False):
+	"""quick: only try the other settings when the first ones give the right
+	size"""
 	name = settings.muxer.name
 	results = set()
 	for group in variants(settings):
@@ -1093,6 +1103,8 @@ def try_cut(srs_data, signature, workspace, settings, start, limit, ends,
 			if number == 0 and (size, crc) in results:
 				break  # same output as the other group
 			results.add((size, crc))
+			if quick and crc is None:
+				return None
 			if number == 0:
 				group_ends = ends[start]
 				ends[start] = group_ends[:1] if crc is not None else (

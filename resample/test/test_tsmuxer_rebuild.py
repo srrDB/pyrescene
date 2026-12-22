@@ -413,9 +413,10 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			for start in (tr.CutStart(900, 0, 0.), tr.CutStart(899, 1, 0.)):
 				for number in (0, 1):
 					current.attempts.append((start, number, None, None))
-		def try_attempts(srs_data, signature, current, attempts):
+		def try_attempts(srs_data, signature, current, attempts, quick):
 			for start, number, _, _ in attempts:
-				tried.append((current.log, start.seconds, number))
+				tried.append((current.log, start.seconds, number) +
+				             (("quick",) if quick else ()))
 		def try_custom_starts(srs_data, signature, current, start_times):
 			tried.append((current.log, "custom"))
 		names = ("find_attempts", "try_attempts", "try_custom_starts")
@@ -424,17 +425,50 @@ class TestTsmuxerRebuild(unittest.TestCase):
 			for name, fake in zip(names, (find_attempts, try_attempts,
 			                              try_custom_starts)):
 				setattr(tr, name, fake)
-			self.assertEqual(None, tr.search(None, None, [
-				tr.StreamSearch(FakeWorkspace(), {}, name) for name in "ab"],
-				[], [], None))
+			for streams in ("ab", "c"):
+				self.assertEqual(None, tr.search(None, None, [
+					tr.StreamSearch(FakeWorkspace(), {}, name)
+					for name in streams], [], [], None))
 		finally:
 			for name, original in zip(names, originals):
 				setattr(tr, name, original)
 		self.assertEqual(
-			[("a", 900, 0), ("b", 900, 0),
+			[("a", 900, 0, "quick"), ("b", 900, 0, "quick"),
+			 ("a", 900, 0), ("b", 900, 0),
 			 ("a", 900, 1), ("a", 899, 0), ("a", 899, 1),
 			 ("b", 900, 1), ("b", 899, 0), ("b", 899, 1),
-			 ("a", "custom"), ("b", "custom")], tried)
+			 ("a", "custom"), ("b", "custom"),
+			 ("c", 900, 0), ("c", 900, 1), ("c", 899, 0), ("c", 899, 1),
+			 ("c", "custom")], tried)
+
+	def test_quick_cut(self):
+		# the other settings are only tried when the size is right
+		signature = b"x" * 256
+		class FakeWorkspace(object):
+			sizes = []
+			def mux(self, settings, start, end):
+				self.sizes.append(settings.sei)
+				return path
+		track = tr.Track(4113, "V_MPEG4/ISO/AVC", 0, "23.976")
+		settings = tr.Settings(tr.Muxer("", "", "name"), [track], {}, True, "",
+		                       True)
+		fd, path = tempfile.mkstemp()
+		os.write(fd, signature)
+		os.close(fd)
+		original = tr.test_cut
+		tr.test_cut = lambda *_: signature
+		try:
+			for size, quick, runs in ((300, True, 1), (256, True, 6),
+			                          (300, False, 6)):
+				srs = type("Srs", (), {"size": size, "crc32": 1})
+				FakeWorkspace.sizes = []
+				self.assertEqual(None, tr.try_cut(
+					srs, signature, FakeWorkspace(), settings, 900, 3000,
+					{900: [960]}, lambda _: None, quick))
+				self.assertEqual(runs, len(FakeWorkspace.sizes), (size, quick))
+		finally:
+			tr.test_cut = original
+			os.unlink(path)
 
 	def test_clip_languages(self):
 		streams = (b"\x10\x11\x05\x1b\x61\x30\x00\x00"
