@@ -153,6 +153,42 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertEqual(90000 * 4 + 3600, main.first_frame(0x1011, 4))
 		self.assertEqual(None, main.first_frame(0x1011, 100))
 
+	def test_time_overflow(self):
+		# numbers of a real sample: 3821 packets, zero from the 1911th on
+		normal = [1000 + i * 148 for i in range(500)]
+		def last_block(count, convert):
+			clock = 118125000000.
+			increase = (2 ** 64 - 30000) / float(count)
+			result = []
+			for _ in range(count):
+				clock += increase
+				result.append(convert(int(clock)) % tr.ATS_WRAP)
+			return result
+		for count in (3821, 3822):
+			times = normal + last_block(count, lambda c: c % 2 ** 64)
+			wanted = normal + last_block(
+				count, lambda c: c if c < 2 ** 63 else 2 ** 63)
+			first = tr.overflow_start(times)
+			self.assertEqual(500 + 1910, first)
+			self.assertEqual(wanted, times[:first] + [0] * (count - 1910))
+			fd, path = tempfile.mkstemp()
+			try:
+				with os.fdopen(fd, "wb") as f:
+					for time in times:
+						f.write(struct.pack(">I", time) + b"\x47" * 188)
+				self.assertTrue(tr.overflow_times(path))
+				with open(path, "rb") as f:
+					data = f.read()
+				self.assertEqual(wanted, [
+					struct.unpack_from(">I", data, o)[0]
+					for o in range(0, len(data), 192)])
+				self.assertTrue(all(
+					data[o + 4:o + 192] == b"\x47" * 188
+					for o in range(0, len(data), 192)))
+			finally:
+				os.unlink(path)
+		self.assertEqual(None, tr.overflow_start(normal))
+
 	def test_attempt_order(self):
 		late = (tr.CutStart(7557, 0, 0.), 1, None, tr.FRAME_AFTER)
 		early = (tr.CutStart(240, 0, 0.5), 2, None, tr.FRAME_AFTER)

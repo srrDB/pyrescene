@@ -97,6 +97,9 @@ SPLIT_PART = "part of a split main file"
 MAX_AUDIO_FRAME = 0.035
 MAX_SPLIT_OPTIONS = 12
 START_TIME_CLOCK = 45000
+# largest normal step between the time stamps of two packets
+MAX_TIME_STEP = 1 << 24
+OVERFLOW_PACKETS = 1 << 17  # at the end of the file, more than one block
 MAX_START_TIME = 2 ** 31 - 1  # limit of the GUI
 # the first frame of a cut can be some frames after the cut start
 MAX_FIRST_FRAME = 0.5
@@ -711,6 +714,53 @@ def file_crc(path):
 			crc = crc32(data, crc)
 	return crc & 0xFFFFFFFF
 
+def overflow_start(times):
+	"""times: arrival time stamps at the end of a file. Returns the index of
+	the first one that a 32-bit tsMuxeR writes as 0, None when there is none.
+
+	When the clock at the end of a split part is before the previous one, the
+	negative difference is used as an unsigned 64-bit number. It is divided
+	over the last packets, so the time goes up to 2 ** 64. 64-bit versions
+	write the low bits, but the conversion in 32-bit versions is signed: from
+	2 ** 63 on the low bits are 0."""
+	steps = [(b - a) % ATS_WRAP for a, b in zip(times, times[1:])]
+	first = next((i for i, step in enumerate(steps, 1)
+	              if step > MAX_TIME_STEP), None)
+	# all steps to the end must be the same, except for rounding
+	if first is None or any(
+			4096 < (step - steps[first]) % ATS_WRAP < ATS_WRAP - 4096
+			for step in steps[first:-1]):
+		return None
+	count = len(times) - first
+	return first + (count + 1) // 2 - 1 if count > 3 else None
+
+def overflow_times(path):
+	"""Changes the time stamps to what a 32-bit tsMuxeR writes. Returns
+	whether the file changed."""
+	with open(path, "r+b") as f:
+		size = f.seek(0, 2)
+		start = max(0, size // PACKET - OVERFLOW_PACKETS) * PACKET
+		f.seek(start)
+		data = bytearray(f.read())
+		times = [struct.unpack_from(">I", data, o)[0] & (ATS_WRAP - 1)
+		         for o in range(0, len(data) - PACKET + 1, PACKET)]
+		first = overflow_start(times)
+		if first is None:
+			return False
+		for o in range(first * PACKET, len(data) - PACKET + 1, PACKET):
+			data[o:o + 4] = b"\x00" * 4
+		f.seek(start)
+		f.write(data)
+	return True
+
+def matching_crc(path, srs_data):
+	"""CRC32 of the file. The time stamps in the file are changed to the ones
+	of a 32-bit tsMuxeR when it doesn't match."""
+	crc = file_crc(path)
+	if crc != srs_data.crc32 and overflow_times(path):
+		return file_crc(path)
+	return crc
+
 def last_time(path, size):
 	"""Seconds since the start of the file when it has this size."""
 	first = last = None
@@ -925,7 +975,8 @@ def try_cut(srs_data, signature, workspace, settings, start, limit, ends,
 				if not out:
 					continue
 				size = os.path.getsize(out)
-				crc = file_crc(out) if size == srs_data.size else None
+				crc = (matching_crc(out, srs_data)
+				       if size == srs_data.size else None)
 				sizes.append((abs(size - srs_data.size), end, size, crc))
 				if crc == srs_data.crc32:
 					log("%s: %s" % (name, describe(variant, start, end)))
@@ -994,7 +1045,8 @@ def try_split(srs_data, signature, workspace, settings, start, log):
 						if f.read(len(signature)) != signature:
 							continue
 					size = os.path.getsize(part)
-					crc = file_crc(part) if size == srs_data.size else None
+					crc = (matching_crc(part, srs_data)
+					       if size == srs_data.size else None)
 					text = "%s: part %s with %s (%s)" % (
 						name, part.split(".")[-2], option,
 						describe_options(variant))
