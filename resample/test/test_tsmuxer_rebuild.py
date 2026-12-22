@@ -87,6 +87,34 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		self.assertTrue("--split-size=200MB" in options, options)
 		self.assertTrue(len(options) <= tr.MAX_SPLIT_OPTIONS)
 
+	def test_muxers_in_folders(self):
+		folder = tempfile.mkdtemp()
+		try:
+			for version in ("2.7.0", "2.6.12"):
+				path = os.path.join(folder, version, "tsMuxeR.exe")
+				os.makedirs(os.path.dirname(path))
+				with open(path, "w") as f:
+					f.write("#!/bin/sh\necho --hdmv-descriptors")
+				os.chmod(path, 0o755)
+			# not a program: skipped
+			path = os.path.join(folder, "2.7.0", "tsMuxeR-other.exe")
+			with open(path, "wb") as f:
+				f.write(b"\x00\x01")
+			os.chmod(path, 0o755)
+			output = sys.stdout
+			sys.stdout = io.StringIO()
+			try:
+				muxers = tr.find_muxers([folder])
+			finally:
+				sys.stdout = output
+			if os.name != "nt":
+				self.assertEqual(["2.6.12/tsMuxeR.exe", "2.7.0/tsMuxeR.exe"],
+				                 [m.name for m in muxers])
+			else:  # none of these files are Windows programs
+				self.assertEqual([], muxers)
+		finally:
+			shutil.rmtree(folder)
+
 	def test_whole_ticks(self):
 		ats = struct.pack(">I", 0x0ecadae0)
 		starts = tr.cut_starts(ats, "23.976", 6900, 378000000,
@@ -162,6 +190,7 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		settings = settings._replace(tracks=tracks[:1])
 		self.assertEqual([1, 1], [len(g) for g in tr.variants(settings)])
 
+	@unittest.skipIf(os.name == "nt", "uses shell scripts")
 	def test_find_muxers(self):
 		folder = tempfile.mkdtemp()
 		try:
@@ -186,7 +215,7 @@ class TestTsmuxerRebuild(unittest.TestCase):
 		tracks = tr.parse_tracks(PROBE)
 		self.assertEqual([4113, 4354, 4608], [t.pid for t in tracks])
 		self.assertEqual([0, -7, 0], [t.delay for t in tracks])
-		settings = tr.Settings(tr.Muxer("", ""), tracks, {4354: "eng"}, True,
+		settings = tr.Settings(tr.Muxer("", "", ""), tracks, {4354: "eng"}, True,
 		                       "insertSEI, contSPS", True)
 		lines = tr.make_meta(settings, "in.m2ts", 900, 970).splitlines()
 		self.assertTrue(lines[0].endswith(
@@ -244,8 +273,10 @@ class TestTsmuxerRebuild(unittest.TestCase):
 				self.assertEqual("/BDMV/STREAM/00006.m2ts", main.name)
 				self.assertEqual(large, main.read(0, 5000))
 				self.assertEqual({0x1100: "deu"}, languages)
+				main.stream.close()
 			main, languages, _ = tr.open_main(folder, "00001")
 			self.assertEqual((small, {}), (main.read(0, 5000), languages))
+			main.stream.close()
 			self.assertRaises(tr.RebuildError, tr.open_main, folder, "9")
 		finally:
 			shutil.rmtree(folder)

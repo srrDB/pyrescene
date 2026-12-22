@@ -51,7 +51,10 @@ the start time of a playlist when that is opened, and it can be entered. When
 nothing else is found, the start times of the playlists on the disc and all
 whole seconds are tried.
 
-tsMuxeR itself is not included, see build_tsmuxer.sh. Example:
+tsMuxeR itself is not included. setup_tsmuxer.ps1 downloads the versions with
+different output on Windows, build_tsmuxer.sh builds them on macOS and Linux.
+
+Example:
   tsmuxer_rebuild.py sample.srs disc.iso -t ~/tsmuxer -o output/
 """
 
@@ -102,7 +105,7 @@ TEST_SECONDS = 3
 MARGIN_SECONDS = 20  # main file data copied after the cut end
 
 Track = namedtuple("Track", "pid codec delay fps")
-Muxer = namedtuple("Muxer", "path hdmv_option")
+Muxer = namedtuple("Muxer", "path hdmv_option name")
 Settings = namedtuple("Settings", "muxer tracks languages fps sei timeshift "
                       "start_time")
 Settings.__new__.__defaults__ = (0,)  # 45 kHz, 0: default of the version
@@ -337,6 +340,19 @@ def open_main(path, wanted=None):
 	def open_extents(name):
 		return MainStream(stream, files[name], name)
 
+	def file_size(name):
+		if open_name == open_file:
+			return os.path.getsize(files[name])
+		return sum(size for _, size in files[name])
+
+	def read_file(name):
+		main = open_name(name)
+		try:
+			return main.read(0, main.size)
+		finally:
+			if open_name == open_file:
+				main.stream.close()
+
 	folder = os.path.dirname(os.path.dirname(os.path.abspath(path)))
 	if os.path.isdir(path):
 		files, open_name = folder_files(path), open_file
@@ -349,6 +365,7 @@ def open_main(path, wanted=None):
 				size = stream.seek(0, 2) or stream.tell()
 				return MainStream(stream, [(0, size)], path), {}, []
 			# file of an extracted disc image
+			stream.close()
 			files, open_name = folder_files(folder), open_file
 			wanted = os.path.basename(path)
 		else:
@@ -359,20 +376,16 @@ def open_main(path, wanted=None):
 	           name.lower().endswith(".m2ts") and (wanted or "") in name]
 	if not streams:
 		raise RebuildError("No .m2ts file found in the main file")
-	main_stream = max((open_name(name) for name in sorted(streams)),
-	                  key=lambda m: m.size)
+	main_stream = open_name(max(sorted(streams), key=file_size))
 	languages = {}
 	info = "/BDMV/CLIPINF/%s.clpi" % main_stream.name.rsplit("/", 1)[1][:5]
 	for name in files:
 		if name.lower() == info.lower():
-			clip = open_name(name)
-			languages = clip_languages(clip.read(0, clip.size))
+			languages = clip_languages(read_file(name))
 	start_times = set()
 	for name in files:
 		if re.match(r"(?i)/bdmv/playlist/[^/]*\.mpls$", name):
-			playlist = open_name(name)
-			start_times.add(playlist_start_time(
-				playlist.read(0, playlist.size)))
+			start_times.add(playlist_start_time(read_file(name)))
 	return main_stream, languages, sorted(start_times - {0})
 
 def playlist_start_time(mpls):
@@ -440,19 +453,31 @@ def find_muxers(paths):
 		for exe in found:
 			if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
 				continue
-			usage = run([exe])
+			try:
+				usage = run([os.path.abspath(exe)])
+			except OSError as error:  # e.g. made for another system
+				print("Skipping %s: %s" % (exe, error))
+				continue
 			if "--no-hdmv-descriptor" in usage:
 				option = ""  # default
 			elif "--hdmv-descriptor" in usage:
 				option = " --hdmv-descriptors"
 			else:
 				option = ""  # versions before the option always add them
-			muxers.append(Muxer(os.path.abspath(exe), option))
+			# downloaded versions have the same name in different folders
+			name = os.path.basename(exe)
+			if exe in nested or not os.path.isdir(path):
+				folder = os.path.basename(os.path.dirname(
+					os.path.abspath(exe)))
+				if re.match(r"(?i)tsmuxer(\.exe)?$", name):
+					name = folder + "/" + name
+			muxers.append(Muxer(os.path.abspath(exe), option, name))
 	return muxers
 
-def run(command):
+def run(command, folder=None):
 	result = subprocess.run(command, stdout=subprocess.PIPE,
-	                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+	                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+	                        cwd=folder)
 	return result.stdout.decode("utf-8", "replace")
 
 def parse_tracks(output):
@@ -524,9 +549,13 @@ class Workspace(object):
 				os.unlink(os.path.join(self.folder, name))
 		meta = os.path.join(self.folder, "sample.meta")
 		out = os.path.join(self.folder, "sample.m2ts")
-		with open(meta, "w", encoding="utf-8") as f:
-			f.write(make_meta(settings, self.source, start, end, split))
-		run([settings.muxer.path, meta, out])
+		# only file names: old versions can have problems with backslashes
+		# and other characters in the path of the folder
+		with open(meta, "w", encoding="utf-8", newline="\n") as f:
+			f.write(make_meta(settings, os.path.basename(self.source), start,
+			                  end, split))
+		run([settings.muxer.path, os.path.basename(meta),
+		     os.path.basename(out)], self.folder)
 		return out
 
 	def mux(self, settings, start, end):
@@ -765,8 +794,10 @@ def search(srs_data, signature, workspace, muxers, languages, start_times,
 	attempts = []
 	normal = []  # formats that can have a custom start time
 	for number, muxer in enumerate(muxers):
-		name = os.path.basename(muxer.path)
-		tracks = parse_tracks(run([muxer.path, workspace.source]))
+		name = muxer.name
+		tracks = parse_tracks(run(
+			[muxer.path, os.path.basename(workspace.source)],
+			workspace.folder))
 		video = [t for t in tracks if t.codec[0] == "V"]
 		if not video or not video[0].fps:
 			log("%s: main stream not supported" % name)
@@ -878,7 +909,7 @@ def variants(settings):
 
 def try_cut(srs_data, signature, workspace, settings, start, limit, ends,
             log):
-	name = os.path.basename(settings.muxer.path)
+	name = settings.muxer.name
 	results = set()
 	for group in variants(settings):
 		head = test_cut(workspace, group[0], start)
@@ -944,7 +975,7 @@ def split_options(start, length, size):
 	return options[:half] + size_options[:half]
 
 def try_split(srs_data, signature, workspace, settings, start, log):
-	name = os.path.basename(settings.muxer.path)
+	name = settings.muxer.name
 	minute = (workspace.main.position_of(start + 60) -
 	          workspace.main.position_of(start)) or 1
 	# tracks that are not in the sample make it longer

@@ -6,10 +6,11 @@
 #
 #   build_tsmuxer.sh FOLDER [TAG...]
 #
-# Without tags: the versions up to 2.7.0 that have a different output. With
-# tags: these releases of https://github.com/teaching-droid/tsMuxer, where the
-# development continued after 2.7.0 (v2.8.0 and later). "latest" is the last
-# release and "all" is every release, which takes long.
+# Without tags: the versions that have a different output. With tags: these
+# releases of https://github.com/teaching-droid/tsMuxer, where the development
+# continued after 2.7.0. Only useful for releases after v4.0.0: v2.8.0 up to
+# v2.18.16 have the same output as 2.7.0, v2.19 the same as v2.20.0 and v3 the
+# same as v4.0.0. "latest" is the last release and "all" is every release.
 #
 # The folder gets one executable per version, tried in the order of the names.
 set -e
@@ -111,4 +112,5 @@ done <<END
 7-2023-06 206fffc
 8-2.7.0 2.7.0
 END
+build_fork v2.20.0 v4.0.0
 finish
